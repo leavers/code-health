@@ -1,9 +1,10 @@
-"""Check discovery and dispatch."""
+"""Check discovery and unified built-in/custom dispatch."""
 
 from __future__ import annotations
 
 import importlib
 import os
+import signal
 from pathlib import Path
 from typing import cast
 
@@ -14,10 +15,12 @@ from code_health.core.config import BUILTIN_CHECKS
 from code_health.core.context import ScanContext
 from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
 from code_health.core.models import CheckResult
+from code_health.custom.runner import run_custom_check
 
 Dimension = str
 
 _WORKER_CONTEXT: ScanContext | None = None
+_BUILTIN_INDEX = {name: index for index, name in enumerate(BUILTIN_CHECKS)}
 
 
 def _discover() -> tuple[str, ...]:
@@ -37,20 +40,30 @@ def _discover() -> tuple[str, ...]:
 DIMENSIONS = _discover()
 
 
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    """Convert SIGTERM in worker processes into KeyboardInterrupt for cleanup."""
+    raise KeyboardInterrupt
+
+
 def _init_worker(context: ScanContext) -> None:
     """Keep the scan context in each worker process."""
     global _WORKER_CONTEXT
     _WORKER_CONTEXT = context
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
 
 def _execute(dimension: Dimension, context: ScanContext) -> CheckResult:
-    """Run one check, propagating known errors and mapping crashes to ExecutionError."""
+    """Run one check, returning per-check errors instead of aborting siblings."""
     try:
         return run_dimension(dimension, context)
-    except UsageError, ConfigError, GitError, ExecutionError:
+    except UsageError, ConfigError:
         raise
+    except (GitError, ExecutionError) as error:
+        return CheckResult(errors=[str(error)], incomplete=True)
     except Exception as error:
-        raise ExecutionError(f"check {dimension} failed: {error}") from error
+        return CheckResult(
+            errors=[f"check {dimension} failed: {error}"], incomplete=True
+        )
 
 
 def _run_worker(dimension: Dimension) -> CheckResult:
@@ -65,8 +78,24 @@ def is_dimension(value: str) -> bool:
     return value in DIMENSIONS
 
 
+def order_selected(selected: tuple[str, ...]) -> tuple[str, ...]:
+    """Order built-in checks by registration order, then custom checks by name."""
+    return tuple(
+        sorted(
+            selected,
+            key=lambda name: (
+                (0, _BUILTIN_INDEX[name], "")
+                if name in _BUILTIN_INDEX
+                else (1, 0, name)
+            ),
+        )
+    )
+
+
 def run_dimension(dimension: Dimension, context: ScanContext) -> CheckResult:
-    """Import and invoke one built-in check by its command name."""
+    """Invoke one built-in or configured custom check by its command name."""
+    if dimension in context.config.custom_checks:
+        return run_custom_check(context, context.config.custom_checks[dimension])
     module_name = f"code_health.checks.{dimension.replace('-', '_')}"
     try:
         module = importlib.import_module(module_name)
@@ -93,17 +122,32 @@ def _run_serial(
     return {dimension: _execute(dimension, context) for dimension in selected}
 
 
+def _shutdown_workers(executor: ProcessPoolExecutor) -> None:
+    """Terminate active worker processes cleanly on interruption."""
+    processes = list((getattr(executor, "_processes", None) or {}).values())
+    for proc in processes:
+        if proc.is_alive():
+            proc.terminate()
+    for proc in processes:
+        proc.join(timeout=1.5)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=0.5)
+    executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _run_parallel(
     context: ScanContext, selected: tuple[str, ...], jobs: int | None = None
 ) -> dict[str, CheckResult]:
     """Run checks in worker processes while preserving selection order."""
     limit = jobs if jobs is not None else (os.process_cpu_count() or 1)
     max_workers = max(1, min(len(selected), limit))
-    with ProcessPoolExecutor(
+    executor = ProcessPoolExecutor(
         max_workers=max_workers,
         initializer=_init_worker,
         initargs=(context,),
-    ) as executor:
+    )
+    try:
         results = parallel_map(
             _run_worker,
             selected,
@@ -111,7 +155,12 @@ def _run_parallel(
             num_prepare=len(selected),
             sort_by_completion=False,
         )
-        return dict(zip(selected, results))
+        ordered = dict(zip(selected, results))
+    except BaseException:
+        _shutdown_workers(executor)
+        raise
+    executor.shutdown(wait=True)
+    return ordered
 
 
 def run_dimensions(
@@ -121,6 +170,7 @@ def run_dimensions(
     jobs: int | None = None,
 ) -> dict[str, CheckResult]:
     """Run checks in parallel unless serial execution or one job is requested."""
-    if len(selected) < 2 or _serial_requested() or jobs == 1:
-        return _run_serial(context, selected)
-    return _run_parallel(context, selected, jobs=jobs)
+    ordered = order_selected(selected)
+    if len(ordered) < 2 or _serial_requested() or jobs == 1:
+        return _run_serial(context, ordered)
+    return _run_parallel(context, ordered, jobs=jobs)

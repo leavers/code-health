@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import sys
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_health.core.config import BUILTIN_CHECKS, Config, load_config
+from code_health.core.context import load_scan_context
 from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
-from code_health.core.models import CheckResult
 from code_health.core.report import (
     CHECK_DESCRIPTIONS,
     build_report,
     exit_code,
     render_human,
 )
+from code_health.dimensions import run_dimensions
 from code_health.preflight import PreflightRequest, run_preflight
 
 HELP = """code-health — opinionated structural checks
@@ -224,7 +226,8 @@ def run(options: Options) -> int:
             no_gitignore=options.no_gitignore,
         ),
     )
-    results = {name: CheckResult() for name in preflight.selected}
+    context = load_scan_context(target, config, git_env=preflight.git_env)
+    results = run_dimensions(context, preflight.selected, jobs=options.jobs)
     extra_errors = [preflight.git_env.error] if preflight.git_env.error else []
     report = build_report(options.command, target, results, extra_errors)
     text = report.to_json() if options.format == "json" else render_human(report)
@@ -235,8 +238,15 @@ def run(options: Options) -> int:
     return exit_code(report)
 
 
+def _raise_interrupt(_signum: int, _frame: object) -> None:
+    """Convert SIGTERM into KeyboardInterrupt so process groups clean up."""
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI and map project exceptions to exit codes."""
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _raise_interrupt)
     try:
         options = parse_args(sys.argv[1:] if argv is None else argv)
         if options.help:
@@ -254,9 +264,14 @@ def main(argv: list[str] | None = None) -> int:
     except BrokenProcessPool as error:
         sys.stderr.write(f"code-health: worker process failed: {error}\n")
         return 4
+    except KeyboardInterrupt:
+        sys.stderr.write("code-health: interrupted\n")
+        return 4
     except OSError as error:
         sys.stderr.write(f"code-health: {error}\n")
         return 4
     except Exception as error:
         sys.stderr.write(f"code-health: internal error: {error}\n")
         return 4
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)

@@ -130,3 +130,27 @@ def test_cli_exit_four_on_runtime_git_or_output_error(
     monkeypatch.undo()
     assert main(["--output", "/nonexistent-dir-xyz/report.json"]) == 4
     assert isinstance(Report("check", ".", "clean", {}), Report)
+
+
+def test_cli_check_end_to_end_exit_codes_and_custom_gate(
+    tmp_path: Path, capsys
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "clean.py").write_text(
+        '"""Doc."""\n\n\ndef ok() -> int:\n    """Return one."""\n    return 1\n',
+        encoding="utf-8",
+    )
+    assert main(["check", str(tmp_path), "--no-gitignore"]) == 0
+    assert "All checks passed!" in capsys.readouterr().out
+
+    (tmp_path / "src" / "bad.py").write_text(
+        "def nope():\n    return 1\n", encoding="utf-8"
+    )
+    assert main(["check", str(tmp_path), "--no-gitignore"]) == 1
+    assert "[blocker]" in capsys.readouterr().out
+
+    (tmp_path / "code-health.toml").write_text(
+        '[custom-checks.ext]\ncommand = ["echo", "hi"]\n', encoding="utf-8"
+    )
+    assert main(["check", str(tmp_path), "--no-gitignore"]) == 2
+    assert "--allow-custom-checks" in capsys.readouterr().err
