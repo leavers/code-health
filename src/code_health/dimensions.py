@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import os
 import signal
+import time
 from pathlib import Path
 from typing import cast
 
@@ -128,8 +129,10 @@ def _shutdown_workers(executor: ProcessPoolExecutor) -> None:
     for proc in processes:
         if proc.is_alive():
             proc.terminate()
+    deadline = time.monotonic() + 1.0
     for proc in processes:
-        proc.join(timeout=1.5)
+        remaining = max(0.0, deadline - time.monotonic())
+        proc.join(timeout=remaining)
         if proc.is_alive():
             proc.kill()
             proc.join(timeout=0.5)

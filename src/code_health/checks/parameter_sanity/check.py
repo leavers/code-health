@@ -285,6 +285,19 @@ def _default_value(
     return values[0] if len(set(values)) == 1 else None
 
 
+def _param_blocker(function: Function, message: str, value: int, limit: int) -> Blocker:
+    """Build a parameter-sanity Blocker for one function."""
+    return Blocker(
+        rule="parameter-sanity",
+        message=message,
+        path=function.path,
+        line=function.line,
+        unit=function.name,
+        value=value,
+        limit=limit,
+    )
+
+
 def _same_type_blocker(
     function: Function,
     parameters: tuple[Parameter, ...],
@@ -304,15 +317,7 @@ def _same_type_blocker(
         f"{names} share type {type_name!r} and flow to distinct named destinations "
         f"({', '.join(sorted(destinations))}); use {suggestion}"
     )
-    return Blocker(
-        rule="parameter-sanity",
-        message=message,
-        path=function.path,
-        line=function.line,
-        unit=function.name,
-        value=len(parameters),
-        limit=2,
-    )
+    return _param_blocker(function, message, len(parameters), 2)
 
 
 def _default_blocker(function: Function, parameter: Parameter, value: str) -> Blocker:
@@ -322,15 +327,7 @@ def _default_blocker(function: Function, parameter: Parameter, value: str) -> Bl
         f"all resolved calls pass {value}, so put it in one options value "
         "with that default"
     )
-    return Blocker(
-        rule="parameter-sanity",
-        message=message,
-        path=function.path,
-        line=function.line,
-        unit=function.name,
-        value=1,
-        limit=0,
-    )
+    return _param_blocker(function, message, 1, 0)
 
 
 def invoke(context: ScanContext) -> CheckResult:

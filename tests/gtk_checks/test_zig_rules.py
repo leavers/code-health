@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from code_health.checks.gtk_rules.zig import analyze_zig
+from code_health.checks.gtk_rules.zig.zig_ast import analyze_zig
 
 
 def test_analyze_zig_detects_class_shape_and_window_pointer_rules() -> None:

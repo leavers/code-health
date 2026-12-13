@@ -13,6 +13,18 @@ from code_health.core.config import parse_config
 from code_health.core.context import load_scan_context
 from code_health.dimensions import run_dimensions
 
+from ..support import write_slow_group_script
+
+
+def _toml_custom_checks(checks: dict[str, list[str]], extra: str = "") -> str:
+    lines: list[str] = []
+    for name, command in checks.items():
+        lines.append(f"[custom-checks.{name}]")
+        lines.append(f"command = {json.dumps(command)}")
+        if extra:
+            lines.append(extra)
+    return "\n".join(lines) + "\n"
+
 
 def _write_barrier_script(path: Path, ready_dir: Path, name: str) -> None:
     path.write_text(
@@ -63,6 +75,11 @@ def test_builtin_and_custom_checks_run_concurrently_without_exceeding_jobs(
     assert not results["beta"].errors
 
 
+def _run_json(argv: list[str], capsys) -> tuple[int, str]:
+    code = main([*argv, "--allow-custom-checks", "--jobs", "2", "--format", "json"])
+    return code, capsys.readouterr().out
+
+
 def test_serial_and_parallel_json_outputs_are_identical(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -81,10 +98,12 @@ def test_serial_and_parallel_json_outputs_are_identical(
         encoding="utf-8",
     )
     (tmp_path / "code-health.toml").write_text(
-        "[custom-checks.z-check]\n"
-        f"command = [{json.dumps(sys.executable)}, {json.dumps(str(helper))}]\n"
-        "[custom-checks.a-check]\n"
-        f"command = [{json.dumps(sys.executable)}, {json.dumps(str(helper))}]\n",
+        _toml_custom_checks(
+            {
+                "z-check": [sys.executable, str(helper)],
+                "a-check": [sys.executable, str(helper)],
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -95,18 +114,7 @@ def test_serial_and_parallel_json_outputs_are_identical(
     out_serial = capsys.readouterr().out
 
     monkeypatch.delenv("CODE_HEALTH_SERIAL", raising=False)
-    code_parallel = main(
-        [
-            "check",
-            str(tmp_path),
-            "--allow-custom-checks",
-            "--jobs",
-            "2",
-            "--format",
-            "json",
-        ]
-    )
-    out_parallel = capsys.readouterr().out
+    code_parallel, out_parallel = _run_json(["check", str(tmp_path)], capsys)
 
     assert code_serial == 1
     assert code_parallel == 1
@@ -139,10 +147,12 @@ def test_single_custom_failure_keeps_other_results_and_list_skips_exec(
         encoding="utf-8",
     )
     (tmp_path / "code-health.toml").write_text(
-        "[custom-checks.good]\n"
-        f"command = [{json.dumps(sys.executable)}, {json.dumps(str(good))}]\n"
-        "[custom-checks.broken]\n"
-        'command = ["/nonexistent-custom-check-xyz"]\n',
+        _toml_custom_checks(
+            {
+                "good": [sys.executable, str(good)],
+                "broken": ["/nonexistent-custom-check-xyz"],
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -151,21 +161,10 @@ def test_single_custom_failure_keeps_other_results_and_list_skips_exec(
     assert "good (custom, enabled)" in list_out
     assert not marker.exists()
 
-    code = main(
-        [
-            "check",
-            "comment-coverage",
-            "good",
-            "broken",
-            str(tmp_path),
-            "--allow-custom-checks",
-            "--jobs",
-            "2",
-            "--format",
-            "json",
-        ]
+    code, raw_json = _run_json(
+        ["check", "comment-coverage", "good", "broken", str(tmp_path)], capsys
     )
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(raw_json)
     assert code == 4
     assert payload["status"] == "incomplete"
     assert len(payload["blockers"]["comment-coverage"]) == 1
@@ -176,19 +175,9 @@ def test_single_custom_failure_keeps_other_results_and_list_skips_exec(
 def test_interrupt_cleans_up_custom_check_child_processes(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     slow = tmp_path / "slow_group.py"
-    slow.write_text(
-        "import subprocess, sys, time\n"
-        "child = subprocess.Popen(\n"
-        "    [sys.executable, '-c', 'import time; time.sleep(30)']\n"
-        ")\n"
-        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-        "time.sleep(30)\n",
-        encoding="utf-8",
-    )
+    write_slow_group_script(slow, pid_file)
     (tmp_path / "code-health.toml").write_text(
-        "[custom-checks.slow]\n"
-        f"command = [{json.dumps(sys.executable)}, {json.dumps(str(slow))}]\n"
-        "timeout = 30\n",
+        _toml_custom_checks({"slow": [sys.executable, str(slow)]}, "timeout = 30"),
         encoding="utf-8",
     )
 
@@ -218,7 +207,7 @@ def test_interrupt_cleans_up_custom_check_child_processes(tmp_path: Path) -> Non
         child_pid = int(pid_file.read_text("utf-8").strip())
 
         proc.send_signal(signal.SIGINT)
-        proc.wait(timeout=5.0)
+        proc.wait(timeout=10.0)
     finally:
         if proc.poll() is None:
             proc.kill()

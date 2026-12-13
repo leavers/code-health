@@ -36,6 +36,7 @@ def _unit_blockers(path: str, unit: Unit, config: Config) -> list[Blocker]:
     result: list[Blocker] = []
 
     def add(rule: str, value: int, limit: int, message: str) -> None:
+        """Append one unit threshold blocker."""
         result.append(
             Blocker(
                 rule=rule,

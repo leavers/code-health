@@ -165,20 +165,19 @@ def _scan_dir(
         special = outside or in_git
         if stat.S_ISDIR(stat_res.st_mode):
             _descend_dir(
-                item, rel, stat_res, (state, outside, in_git, special), entries
+                (item, rel, stat_res), (state, outside, in_git, special), entries
             )
         elif stat.S_ISREG(stat_res.st_mode):
             entries.append(ScannedEntry(rel, special, False, state.via_dir_symlink))
 
 
 def _descend_dir(
-    item: os.DirEntry[str],
-    rel: str,
-    stat_res: os.stat_result,
+    target: tuple[os.DirEntry[str], str, os.stat_result],
     flags: tuple[_WalkState, bool, bool, bool],
     entries: list[ScannedEntry],
 ) -> None:
     """Descend into a subdirectory unless it loops or is an unreferenced special dir."""
+    item, rel, stat_res = target
     state, outside, in_git, special = flags
     key = (stat_res.st_dev, stat_res.st_ino)
     if key in state.ancestors:

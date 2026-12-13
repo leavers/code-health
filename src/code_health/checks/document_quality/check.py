@@ -46,6 +46,7 @@ def _strip_preserving_lines(content: str) -> str:
     """Blank out fenced and inline code while preserving newline positions."""
 
     def mask(match: re.Match[str]) -> str:
+        """Replace non-newline characters with spaces."""
         return re.sub(r"[^\n]", " ", match.group(0))
 
     without_fences = _FENCE.sub(mask, content)

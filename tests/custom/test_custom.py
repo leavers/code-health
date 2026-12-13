@@ -16,6 +16,8 @@ from code_health.core.models import Blocker
 from code_health.custom.protocol import build_input_payload, parse_output_payload
 from code_health.custom.runner import run_custom_check
 
+from ..support import write_slow_group_script
+
 
 def test_input_and_output_schemas_match_protocol_and_example(tmp_path: Path) -> None:
     repo = Path(__file__).resolve().parents[2]
@@ -174,15 +176,7 @@ def test_runner_rejects_nonzero_exit_missing_cmd_and_kills_process_group_on_time
     )
     pid_file = tmp_path / "child.pid"
     slow = tmp_path / "slow.py"
-    slow.write_text(
-        "import subprocess, sys, time\n"
-        "child = subprocess.Popen(\n"
-        "    [sys.executable, '-c', 'import time; time.sleep(30)']\n"
-        ")\n"
-        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-        "time.sleep(30)\n",
-        encoding="utf-8",
-    )
+    write_slow_group_script(slow, pid_file)
 
     cfg = parse_config(
         {
