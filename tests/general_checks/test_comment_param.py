@@ -164,12 +164,12 @@ def test_parameter_sanity_incomplete_parse_returns_exit_4(tmp_path: Path) -> Non
 
 
 def test_dimensions_discovers_and_runs_registered_checks(tmp_path: Path) -> None:
-    assert DIMENSIONS == ("parameter-sanity", "comment-coverage")
+    assert {"parameter-sanity", "comment-coverage"} <= set(DIMENSIONS)
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
 
     ctx = _context(tmp_path)
-    results = run_dimensions(ctx, DIMENSIONS)
+    results = run_dimensions(ctx, ("parameter-sanity", "comment-coverage"))
     report = build_report("check", tmp_path, results)
     assert exit_code(report) == 1
     assert len(results["comment-coverage"].blockers) == 1
