@@ -80,12 +80,12 @@ def _documented(node: Any, language: str) -> bool:
         first = body.named_children[0] if body and body.named_children else None
         if first is None:
             return False
-        if first.type == "string":
+        if first.type in {"string", "docstring"}:
             return True
         return bool(
             first.type == "expression_statement"
             and first.named_children
-            and first.named_children[0].type == "string"
+            and first.named_children[0].type in {"string", "docstring"}
         )
     anchor = node
     previous = getattr(anchor, "prev_named_sibling", None)
