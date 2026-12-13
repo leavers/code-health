@@ -1,3 +1,7 @@
 """GTK/GObject component architecture and Blueprint checks."""
 
-__all__: list[str] = []
+from . import check
+
+invoke = check.invoke
+
+__all__ = ["invoke"]

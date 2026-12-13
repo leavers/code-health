@@ -118,12 +118,25 @@ def detect_git_environment(target: Path, no_gitignore: bool) -> GitEnvironment:
     raise GitError(proc.stderr.strip() or "git rev-parse failed")
 
 
-def _check_gtk_tools() -> None:
-    """Verify external tools required when gtk-rules is active."""
+def _check_gtk_tools(config: Config) -> None:
+    """Verify external tools and capabilities required when gtk-rules is active."""
     missing = [tool for tool in GTK_TOOLS if shutil.which(tool) is None]
     if missing:
         joined = ", ".join(missing)
         raise ConfigError(f"gtk-rules requires missing tool(s): {joined}")
+    if config.gtk_rules.lint_rules:
+        compiler = shutil.which("blueprint-compiler")
+        assert compiler is not None
+        proc = subprocess.run(
+            [compiler, "lint", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise ConfigError(
+                "blueprint-compiler does not support 'lint'; upgrade to 0.20 or later"
+            )
 
 
 def run_preflight(
@@ -139,7 +152,7 @@ def run_preflight(
         raise UsageError(f"custom checks ({joined}) require --allow-custom-checks")
 
     if "gtk-rules" in selected:
-        _check_gtk_tools()
+        _check_gtk_tools(config)
 
     git_env = detect_git_environment(target, req.no_gitignore)
     return PreflightState(selected=selected, git_env=git_env)
