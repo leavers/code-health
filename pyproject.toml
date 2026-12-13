@@ -29,5 +29,11 @@ include = ["pyproject.toml", "src/**/*.py", "tests/**/*.py"]
 [tool.ruff.lint]
 select = ["I", "F", "E"]
 
+[tool.ty.src]
+exclude = ["tests"]
+
+[tool.ty.environment]
+python = ".venv"
+
 [tool.uv]
 package = true
