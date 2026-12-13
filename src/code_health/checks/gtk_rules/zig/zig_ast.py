@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -10,6 +9,7 @@ from typing import Any
 
 from tree_sitter_language_pack import get_parser
 
+from code_health.checks.gtk_rules.blueprint.mirror import mirror_findings
 from code_health.checks.gtk_rules.types import (
     Finding,
     ZigActionReg,
@@ -639,19 +639,6 @@ def _analyze_class_field_uses(struct_node: Any, source: bytes, cls: ZigClass) ->
     }
 
 
-def _optional_mirror_findings(
-    struct_node: Any, source: bytes, cls: ZigClass
-) -> list[Finding]:
-    """Run mirror_findings once the blueprint subpackage is present."""
-    try:
-        module = importlib.import_module(
-            "code_health.checks.gtk_rules.blueprint.mirror"
-        )
-    except ModuleNotFoundError:
-        return []
-    return list(module.mirror_findings(struct_node, source, cls))
-
-
 def _build_class(
     name: str, struct_node: Any, source: bytes, info: ZigFileInfo
 ) -> ZigClass | None:
@@ -683,7 +670,7 @@ def _build_class(
     from code_health.checks.gtk_rules.zig.init_only import init_only_findings
 
     info.findings.extend(init_only_findings(struct_node, source, cls))
-    info.findings.extend(_optional_mirror_findings(struct_node, source, cls))
+    info.findings.extend(mirror_findings(struct_node, source, cls))
     return cls
 
 
