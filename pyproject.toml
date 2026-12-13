@@ -9,7 +9,7 @@ dependencies = [
   "flexexecutor>=0.0.13",
   "fluentmap>=0.1.1",
   "pathspec>=1.1.1",
-  "tree-sitter-language-pack>=1.25.2",
+  "tree-sitter-language-pack>=1.25.2,<2.0",
 ]
 
 [project.scripts]
