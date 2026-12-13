@@ -163,6 +163,23 @@ def test_parameter_sanity_incomplete_parse_returns_exit_4(tmp_path: Path) -> Non
     assert exit_code(report) == 4
 
 
+def test_parameter_sanity_allows_valid_zig_opaque_and_extern_declarations(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "ffi.zig").write_text(
+        "pub const Session = opaque {};\npub extern fn soup_session_new() *Session;\n",
+        encoding="utf-8",
+    )
+
+    result = parameter_sanity(
+        _context(tmp_path, {"parameter-sanity": {"includes": ["src/**/*.zig"]}})
+    )
+    assert result.coverage is not None
+    assert result.coverage.missing == []
+    assert result.blockers == []
+
+
 def test_dimensions_discovers_and_runs_registered_checks(tmp_path: Path) -> None:
     assert {"parameter-sanity", "comment-coverage"} <= set(DIMENSIONS)
     (tmp_path / "src").mkdir()

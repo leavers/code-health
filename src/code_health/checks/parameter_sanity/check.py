@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from code_health.analysis.metrics import language_of
+from code_health.analysis.metrics import language_of, measure_file
 from code_health.analysis.parameter_syntax import (
     Call,
     Function,
@@ -49,7 +49,10 @@ def _parse_files(context: ScanContext) -> tuple[list[ParsedFile], Coverage]:
             language = functions[0].language if functions else language_of(path)
             bucket = coverage.languages.setdefault(language, {"files": 0, "missing": 0})
             bucket["files"] += 1
-            if tree.root_node.has_error:
+            if (
+                tree.root_node.has_error
+                and measure_file(path, content, language).parse_error is not None
+            ):
                 bucket["missing"] += 1
                 coverage.missing.append(path)
         if scoped:
