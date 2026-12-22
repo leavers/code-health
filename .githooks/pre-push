@@ -1,0 +1,36 @@
+#!/bin/sh
+# Block pushing dropped/* branches and run checks before pushing.
+# Enable with `git config core.hooksPath .githooks`.
+
+set -eu
+
+has_push=0
+if [ -t 0 ]; then
+  has_push=1
+else
+  while read -r local_ref _local_sha _remote_ref _remote_sha; do
+    # A queued branch exists locally only; pushing it spreads a doomed worktree.
+    case "$local_ref" in
+      refs/heads/dropped/*)
+        echo "Refused: $local_ref is queued for deletion and must not be pushed." >&2
+        exit 1
+        ;;
+    esac
+    if [ "$local_ref" != "(delete)" ]; then
+      has_push=1
+    fi
+  done
+fi
+
+if [ "$has_push" -eq 0 ]; then
+  exit 0
+fi
+
+# Git hooks export GIT_DIR/GIT_WORK_TREE; clear them so nested git commands
+# (such as code-health and tests) resolve from the working tree cleanly.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
+just check-format
+just lint
+just test
+just health

@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Opinionated structural and code-health checks for a repository"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.15"
+requires-python = ">=3.15, <3.16"
 dependencies = [
   "flexexecutor>=0.0.13",
   "fluentmap>=0.1.1",
@@ -22,12 +22,29 @@ dev = ["pytest>=8.3", "ruff", "ty"]
 requires = ["uv_build>=0.13.6,<0.14.0"]
 build-backend = "uv_build"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.ruff]
 line-length = 88
 include = ["pyproject.toml", "src/**/*.py", "tests/**/*.py"]
 
 [tool.ruff.lint]
-select = ["I", "F", "E"]
+select = ["I", "F", "E", "ANN001", "ANN002", "ANN003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["ANN001", "ANN002", "ANN003"]
+
+[tool.tombi.files]
+include = ["pyproject.toml", "code-health.toml"]
+
+[tool.tombi.format.rules]
+indent-style = "space"
+line-width = 88
+indent-width = 2
+
+[tool.tombi.schema]
+enabled = false
 
 [tool.ty.src]
 exclude = ["tests"]
