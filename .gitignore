@@ -6,3 +6,11 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# Local agent config and skills
+.agents/local/
+.agents/skills/
+
+# Kata local project binding
+.kata.toml
+.kata.local.toml
