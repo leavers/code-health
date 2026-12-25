@@ -208,7 +208,6 @@ def test_symlink_paths_use_logical_location_and_excludes(tmp_path: Path) -> None
         parse_config({"readability": {"includes": ["**/*.py"]}}),
         detect_git_environment(tmp_path, no_gitignore=False),
     )
-    # read_text uses logical path; selected files include logical symlink paths.
     no_inc_ctx = load_scan_context(
         tmp_path, parse_config({}), detect_git_environment(tmp_path, no_gitignore=False)
     )
