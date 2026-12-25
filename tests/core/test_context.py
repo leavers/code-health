@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -142,3 +143,139 @@ def test_in_root_dir_symlink_and_git_missing_fallback(
         "alias/ok.py",
         "real/ok.py",
     ]
+
+
+@pytest.mark.parametrize("ignore_kind", ["gitignore-name", "gitignore-dir", "excludes"])
+def test_ignored_external_dir_symlink_pruned_before_descent(
+    tmp_path: Path, monkeypatch, ignore_kind: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ext.py").write_text("x = 1\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "flatpak").mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "src" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    target = repo / "flatpak" / ".flatpak-builder"
+    target.symlink_to(outside, target_is_directory=True)
+
+    data: dict[str, object] = {"parameter-sanity": {"includes": ["src/**/*.py"]}}
+    if ignore_kind == "gitignore-name":
+        (repo / ".gitignore").write_text(".flatpak-builder\n", encoding="utf-8")
+    elif ignore_kind == "gitignore-dir":
+        (repo / ".gitignore").write_text(
+            "flatpak/.flatpak-builder/\n", encoding="utf-8"
+        )
+    else:
+        data["common"] = {"excludes": ["flatpak/.flatpak-builder/"]}
+
+    real_scandir = os.scandir
+
+    def guarded_scandir(path: os.PathLike[str] | str = "."):
+        if Path(path).name == ".flatpak-builder":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    ctx = load_scan_context(
+        repo, parse_config(data), detect_git_environment(repo, no_gitignore=False)
+    )
+    assert ctx.files_for("parameter-sanity") == ["src/main.py"]
+    expected_readability = (
+        ["src/main.py"]
+        if ignore_kind == "excludes"
+        else [
+            ".gitignore",
+            "src/main.py",
+        ]
+    )
+    assert ctx.files_for("readability") == expected_readability
+
+
+def test_symlink_paths_use_logical_location_and_excludes(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "real" / "top.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "real" / "sub" / "deep.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / "alias_skip").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / ".gitignore").write_text("real/sub/\nalias_skip/\n", encoding="utf-8")
+
+    ctx = load_scan_context(
+        tmp_path,
+        parse_config({"readability": {"includes": ["**/*.py"]}}),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    # read_text uses logical path; selected files include logical symlink paths.
+    no_inc_ctx = load_scan_context(
+        tmp_path, parse_config({}), detect_git_environment(tmp_path, no_gitignore=False)
+    )
+    assert no_inc_ctx.files_for("readability") == [
+        ".gitignore",
+        "alias/sub/deep.py",
+        "alias/top.py",
+        "real/top.py",
+    ]
+
+    excl_ctx = load_scan_context(
+        tmp_path,
+        parse_config({"common": {"excludes": ["alias/sub/"]}}),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert excl_ctx.files_for("readability") == [
+        ".gitignore",
+        "alias/top.py",
+        "real/top.py",
+    ]
+    assert ctx.files_for("readability") == [
+        "alias/sub/deep.py",
+        "alias/top.py",
+        "real/sub/deep.py",
+        "real/top.py",
+    ]
+
+
+def test_symlink_loops_terminate(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "a" / "loop").symlink_to("..", target_is_directory=True)
+    (tmp_path / "self").symlink_to("self")
+
+    ctx = load_scan_context(
+        tmp_path,
+        parse_config({"readability": {"includes": ["**/*.py"]}}),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx.files_for("readability") == ["a/keep.py"]
+
+
+def test_file_symlink_and_non_ignored_external_symlink_scanned(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "ext.py").write_text("v = 1\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "lib").mkdir()
+    (repo / "lib" / "base.py").write_text("y = 2\n", encoding="utf-8")
+    (repo / "link.py").symlink_to(repo / "lib" / "base.py")
+    (repo / "ext_link").symlink_to(outside, target_is_directory=True)
+
+    ctx = load_scan_context(
+        repo,
+        parse_config({"readability": {"includes": ["ext_link/**/*.py"]}}),
+        detect_git_environment(repo, no_gitignore=False),
+    )
+    assert ctx.files_for("readability") == ["ext_link/ext.py"]
+
+    link_only = load_scan_context(
+        repo,
+        parse_config({"readability": {"includes": ["link.py"]}}),
+        detect_git_environment(repo, no_gitignore=False),
+    )
+    assert link_only.files_for("readability") == ["link.py"]
+    assert link_only.read_text("link.py") == "y = 2\n"

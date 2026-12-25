@@ -11,7 +11,11 @@ from pathlib import Path
 from code_health.core.config import BUILTIN_CHECKS, Config
 from code_health.core.errors import ExecutionError
 from code_health.paths.git import git_ignored_set
-from code_health.paths.ignore import matches_patterns, pathspec_ignored_set
+from code_health.paths.ignore import (
+    dir_ignored_by_pathspec,
+    matches_patterns,
+    pathspec_ignored_set,
+)
 from code_health.preflight import GitEnvironment, detect_git_environment
 
 
@@ -35,6 +39,8 @@ class _WalkState:
     in_git: bool
     via_dir_symlink: bool
     has_includes: bool
+    common_excludes: tuple[str, ...]
+    ignore_mode: str
 
 
 @dataclass(slots=True)
@@ -171,17 +177,33 @@ def _scan_dir(
             entries.append(ScannedEntry(rel, special, False, state.via_dir_symlink))
 
 
+def _dir_excluded(rel: str, patterns: tuple[str, ...]) -> bool:
+    """Match excludes against a directory path including directory-only globs."""
+    if not patterns:
+        return False
+    return matches_patterns(f"{rel}/", list(patterns)) or matches_patterns(
+        rel, list(patterns)
+    )
+
+
 def _descend_dir(
     target: tuple[os.DirEntry[str], str, os.stat_result],
     flags: tuple[_WalkState, bool, bool, bool],
     entries: list[ScannedEntry],
 ) -> None:
-    """Descend into a subdirectory unless it loops or is an unreferenced special dir."""
+    """Descend unless looping, ignored/excluded, or an unreferenced special dir."""
     item, rel, stat_res = target
     state, outside, in_git, special = flags
     key = (stat_res.st_dev, stat_res.st_ino)
     if key in state.ancestors:
         return
+    if item.is_symlink() or outside:
+        # Prune ignored/excluded symlinks before descending (git check-ignore
+        # cannot handle paths beyond a symlink, so use pathspec semantics).
+        if _dir_excluded(rel, state.common_excludes):
+            return
+        if state.ignore_mode != "disabled" and dir_ignored_by_pathspec(state.root, rel):
+            return
     if special and not state.has_includes:
         return
     next_state = _WalkState(
@@ -191,6 +213,8 @@ def _descend_dir(
         in_git=in_git,
         via_dir_symlink=state.via_dir_symlink or item.is_symlink(),
         has_includes=state.has_includes,
+        common_excludes=state.common_excludes,
+        ignore_mode=state.ignore_mode,
     )
     _scan_dir(Path(item.path), rel, next_state, entries)
 
@@ -229,6 +253,8 @@ def load_scan_context(
         in_git=False,
         via_dir_symlink=False,
         has_includes=_has_any_includes(config),
+        common_excludes=tuple(config.common.excludes),
+        ignore_mode=env.mode,
     )
     entries: list[ScannedEntry] = []
     _scan_dir(root, "", state, entries)
