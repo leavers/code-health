@@ -8,7 +8,7 @@ build/
 *.egg-info/
 
 # Local agent config and skills
-.agents/local/
+.agents/local
 .agents/skills/
 
 # Kata local project binding
