@@ -45,6 +45,25 @@ def _ancestor_dirs(rel: str) -> list[str]:
     return dirs
 
 
+def dir_ignored_by_pathspec(root: Path, rel: str) -> bool:
+    """Check whether a directory path matches gitignore-style rules.
+
+    Uses trailing-slash form so directory-only rules match, and never loads
+    a .gitignore from inside `rel` itself.
+    """
+    target = rel.rstrip("/") + "/"
+    global_spec = _read_spec(_global_ignore_path())
+    info_spec = _read_spec(root / ".git" / "info" / "exclude")
+    dir_specs = _load_dir_specs(root, [rel.rstrip("/")])
+
+    state = _apply_spec(global_spec, target, False)
+    state = _apply_spec(info_spec, target, state)
+    for dir_rel in _ancestor_dirs(rel.rstrip("/")):
+        sub_rel = target[len(dir_rel) + 1 :] if dir_rel else target
+        state = _apply_spec(dir_specs[dir_rel], sub_rel, state)
+    return state
+
+
 def _apply_spec(spec: PathSpec | None, target: str, current: bool) -> bool:
     """Apply a single PathSpec result when it matches or negates target."""
     if spec is None:
