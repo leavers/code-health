@@ -387,3 +387,23 @@ def test_zig_and_typescript_package_cycle_options_and_tsconfig_rebase(
 
     with pytest.raises(ConfigError, match="tsconfig"):
         parse_config({"dependency-direction": {"typescript": {"tsconfig": "  "}}})
+
+
+def test_dependency_direction_rejects_absolute_paths(tmp_path: Path) -> None:
+    from code_health.cli import main
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[dependency-direction.python]\nallow-cycles = [["/abs", "b"]]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="relative"):
+        load_config(tmp_path)
+    assert main(["check", str(tmp_path)]) == 2
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[dependency-direction.typescript]\ntsconfig = "/etc/tsconfig.json"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="relative"):
+        load_config(tmp_path)
+    assert main(["check", str(tmp_path)]) == 2

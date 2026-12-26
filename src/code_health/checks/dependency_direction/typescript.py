@@ -16,9 +16,14 @@ from .cycles import CycleEvidence, format_cycle_blockers, package_dir, simple_cy
 
 TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 TS_SPECIFIER = re.compile(
-    r"""(?:from\s+|import\s*\(\s*|require\(\s*|\bimport\s+)["']([^"']+)["']"""
+    r"""(?<![.\w$])(?:from\s+|import\s*\(\s*|require\(\s*|import\s+)["']([^"']+)["']"""
+)
+_TS_TOKEN = re.compile(
+    r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/"""
 )
 _JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+_TRAILING_COMMA = re.compile(r",\s*([}\]])")
 
 
 @dataclass(slots=True, frozen=True)
@@ -69,6 +74,14 @@ def _match_known(base: str, known: set[str]) -> str | None:
     return next((item for item in candidates if item in known), None)
 
 
+def _strip_ts_comments(text: str) -> str:
+    """Remove // and /* */ comments outside quoted or template TS/JS strings."""
+    return _TS_TOKEN.sub(
+        lambda match: match.group(0) if match.group(0)[0] in {"'", '"', "`"} else " ",
+        text,
+    )
+
+
 def _strip_jsonc_comments(text: str) -> str:
     """Remove // and /* */ comments outside double-quoted JSON strings."""
     return _JSONC_TOKEN.sub(
@@ -77,8 +90,20 @@ def _strip_jsonc_comments(text: str) -> str:
     )
 
 
+def _strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas before } or ] outside double-quoted JSON strings."""
+    parts: list[str] = []
+    pos = 0
+    for match in _JSON_STRING.finditer(text):
+        parts.append(_TRAILING_COMMA.sub(r"\1", text[pos : match.start()]))
+        parts.append(match.group(0))
+        pos = match.end()
+    parts.append(_TRAILING_COMMA.sub(r"\1", text[pos:]))
+    return "".join(parts)
+
+
 def _decode_tsconfig(tsconfig_path: Path) -> dict[str, object] | None:
-    """Read and parse tsconfig JSON (with basic JSONC comment stripping)."""
+    """Read and parse tsconfig JSON (with JSONC comment and trailing comma support)."""
     try:
         raw = tsconfig_path.read_text(encoding="utf-8")
     except OSError:
@@ -86,8 +111,9 @@ def _decode_tsconfig(tsconfig_path: Path) -> dict[str, object] | None:
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
+        cleaned = _strip_trailing_commas(_strip_jsonc_comments(raw))
         try:
-            parsed = json.loads(_strip_jsonc_comments(raw))
+            parsed = json.loads(cleaned)
         except json.JSONDecodeError:
             return None
     return parsed if isinstance(parsed, dict) else None
@@ -111,7 +137,12 @@ def _extract_path_entries(raw_paths: object) -> tuple[tuple[str, tuple[str, ...]
 
 def _load_tsconfig_paths(root: Path, tsconfig_rel: str) -> _TsConfigPaths:
     """Load compilerOptions.baseUrl and paths without following extends."""
-    data = _decode_tsconfig(root / tsconfig_rel)
+    if posixpath.isabs(tsconfig_rel):
+        return _TsConfigPaths()
+    tsconfig_path = (root / tsconfig_rel).resolve()
+    if not tsconfig_path.is_relative_to(root.resolve()):
+        return _TsConfigPaths()
+    data = _decode_tsconfig(tsconfig_path)
     if data is None:
         return _TsConfigPaths()
     options = data.get("compilerOptions")
@@ -176,7 +207,7 @@ def _record_file_edges(
     """Extract imports from one file and add cross-package edges to graph."""
     src_pkg = package_dir(source, is_python=False, py_init_dirs=set())
     graph.pkg_files.setdefault(src_pkg, []).append(source)
-    for specifier in TS_SPECIFIER.findall(content):
+    for specifier in TS_SPECIFIER.findall(_strip_ts_comments(content)):
         target = _resolve_specifier(source, specifier, resolver)
         if target is None:
             continue

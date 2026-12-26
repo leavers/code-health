@@ -78,8 +78,8 @@ def _parse_build_zig_modules(root: Path) -> dict[str, str]:
     return modules
 
 
-def _skip_string(content: str, idx: int) -> int:
-    """Return index immediately after a double-quoted Zig string literal."""
+def _skip_quoted(content: str, idx: int, quote: str) -> int:
+    """Return index immediately after a single- or double-quoted Zig literal."""
     length = len(content)
     idx += 1
     while idx < length:
@@ -87,16 +87,28 @@ def _skip_string(content: str, idx: int) -> int:
         if ch == "\\":
             idx += 2
             continue
-        if ch == '"':
+        if ch == quote:
             return idx + 1
         idx += 1
     return length
 
 
-def _skip_line_comment(content: str, idx: int) -> int:
-    """Return index immediately after a Zig // line comment."""
+def _skip_to_line_end(content: str, idx: int) -> int:
+    """Return index immediately after the current physical line."""
     newline = content.find("\n", idx)
     return len(content) if newline == -1 else newline + 1
+
+
+def _skip_zig_token(content: str, idx: int) -> int:
+    """Return the end index if a Zig comment or string/char literal starts at idx."""
+    ch = content[idx]
+    if ch in ('"', "'"):
+        return _skip_quoted(content, idx, ch)
+    if idx + 1 >= len(content):
+        return idx
+    if ch == content[idx + 1] and ch in ("/", "\\"):
+        return _skip_to_line_end(content, idx)
+    return idx
 
 
 def _find_block_end(content: str, open_idx: int) -> int:
@@ -105,13 +117,11 @@ def _find_block_end(content: str, open_idx: int) -> int:
     depth = 1
     idx = open_idx + 1
     while idx < length and depth > 0:
+        next_idx = _skip_zig_token(content, idx)
+        if next_idx > idx:
+            idx = next_idx
+            continue
         ch = content[idx]
-        if ch == '"':
-            idx = _skip_string(content, idx)
-            continue
-        if ch == "/" and idx + 1 < length and content[idx + 1] == "/":
-            idx = _skip_line_comment(content, idx)
-            continue
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -128,14 +138,23 @@ def _blank_keeping_newlines(segment: str) -> str:
 def _strip_test_blocks(content: str) -> str:
     """Blank out Zig test blocks while preserving offsets and line numbers."""
     parts: list[str] = []
+    length = len(content)
     cursor = 0
-    for match in TEST_BLOCK_RE.finditer(content):
-        if match.start() < cursor:
+    idx = 0
+    while idx < length:
+        next_idx = _skip_zig_token(content, idx)
+        if next_idx > idx:
+            idx = next_idx
+            continue
+        match = TEST_BLOCK_RE.match(content, idx) if content[idx] == "t" else None
+        if match is None:
+            idx += 1
             continue
         end = _find_block_end(content, match.end() - 1)
-        parts.append(content[cursor : match.start()])
-        parts.append(_blank_keeping_newlines(content[match.start() : end]))
+        parts.append(content[cursor:idx])
+        parts.append(_blank_keeping_newlines(content[idx:end]))
         cursor = end
+        idx = end
     if not parts:
         return content
     parts.append(content[cursor:])

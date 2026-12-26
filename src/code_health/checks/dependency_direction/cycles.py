@@ -19,6 +19,8 @@ class _CycleSearch:
     adj: dict[str, set[str]]
     index_of: dict[str, int]
     limit: int
+    max_steps: int
+    steps: int = 0
     result: dict[frozenset[str], list[str]] = field(default_factory=dict)
     start: str = ""
     start_idx: int = 0
@@ -49,6 +51,11 @@ class _CycleSearch:
 
     def _dfs(self, node: str) -> None:
         """Walk neighbors at or after start_idx without repeating path vertices."""
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise ExecutionError(
+                "package dependency cycle search exceeded complexity limit"
+            )
         for nxt in sorted(self.adj.get(node, ())):
             if nxt == node:
                 continue
@@ -64,19 +71,68 @@ class _CycleSearch:
             self.on_path.remove(nxt)
 
 
+def strong_components(adj: dict[str, set[str]]) -> list[list[str]]:
+    """Return sorted non-trivial strongly connected components (size >= 2)."""
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    components: list[list[str]] = []
+    counter = 0
+
+    def visit(node: str) -> None:
+        """Explore a node and emit non-trivial SCCs."""
+        nonlocal counter
+        index[node] = low[node] = counter
+        counter += 1
+        stack.append(node)
+        on_stack.add(node)
+        for target in sorted(adj.get(node, ())):
+            if target == node or target not in adj:
+                continue
+            if target not in index:
+                visit(target)
+                low[node] = min(low[node], low[target])
+            elif target in on_stack:
+                low[node] = min(low[node], index[target])
+        if low[node] != index[node]:
+            return
+        component: list[str] = []
+        while stack:
+            item = stack.pop()
+            on_stack.discard(item)
+            component.append(item)
+            if item == node:
+                break
+        if len(component) >= 2:
+            components.append(sorted(component))
+
+    for node in sorted(adj):
+        if node not in index:
+            visit(node)
+    return components
+
+
 def simple_cycle_sets(
     adj: dict[str, set[str]], limit: int = MAX_CYCLE_SETS
 ) -> dict[frozenset[str], list[str]]:
     """Map each distinct simple-cycle node set (size >= 2) to one witness cycle.
 
-    Self-loops are ignored. Raises ExecutionError if the number of distinct
-    node sets exceeds ``limit``.
+    Self-loops are ignored. Prunes acyclic subgraphs via Tarjan SCCs.
+    Raises ExecutionError if distinct node sets exceed ``limit`` or DFS step
+    budget is exhausted.
     """
-    nodes = sorted(adj)
-    index_of = {node: idx for idx, node in enumerate(nodes)}
-    search = _CycleSearch(adj=adj, index_of=index_of, limit=limit)
-    for start in nodes:
-        search.run(start)
+    max_steps = max(limit * 200, 100_000)
+    search = _CycleSearch(adj={}, index_of={}, limit=limit, max_steps=max_steps)
+    for component in strong_components(adj):
+        comp_set = set(component)
+        search.adj = {
+            node: {nxt for nxt in adj.get(node, ()) if nxt in comp_set and nxt != node}
+            for node in component
+        }
+        search.index_of = {node: idx for idx, node in enumerate(component)}
+        for start in component:
+            search.run(start)
     return search.result
 
 
@@ -164,4 +220,5 @@ __all__ = [
     "format_cycle_blockers",
     "package_dir",
     "simple_cycle_sets",
+    "strong_components",
 ]

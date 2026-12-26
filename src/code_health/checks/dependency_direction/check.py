@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from code_health.analysis.metrics import language_of
 from code_health.core.context import ScanContext
-from code_health.core.models import Blocker, CheckResult
+from code_health.core.models import Blocker, CheckResult, Coverage
 
 from . import python as python_mod
 from . import typescript as typescript_mod
 from . import zig as zig_mod
+from .cycles import strong_components
 
 TS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\(\s*)["']([^"']+)["']""")
 PY_FROM = re.compile(r"^\s*from\s+(\.*)([\w.]*)\s+import\s+", re.M)
@@ -20,6 +22,21 @@ PY_IMPORT = re.compile(r"^\s*import\s+([\w.]+)", re.M)
 ZIG_IMPORT = re.compile(r"""@import\(\s*"([^"]+)"\s*\)""")
 TS_EXTENSIONS = (".ts", ".tsx", ".js", ".mjs", ".cjs")
 SUPPORTED_LANGUAGES = {"ts", "tsx", "js", "python", "zig"}
+_PRUNED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        "dist",
+        "build",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -168,50 +185,10 @@ def _edges(contents: dict[str, str], known: set[str]) -> list[Edge]:
 
 def _cycles(edges: list[Edge]) -> list[list[str]]:
     """Return unique strongly connected components with at least two nodes."""
-    adjacency: dict[str, list[str]] = {}
+    adjacency: dict[str, set[str]] = {}
     for edge in edges:
-        targets = adjacency.setdefault(edge.source, [])
-        if edge.target not in targets:
-            targets.append(edge.target)
-    for targets in adjacency.values():
-        targets.sort()
-
-    index: dict[str, int] = {}
-    low: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    components: list[list[str]] = []
-    counter = 0
-
-    def visit(node: str) -> None:
-        """Walk the graph and collect non-trivial strongly connected components."""
-        nonlocal counter
-        index[node] = low[node] = counter
-        counter += 1
-        stack.append(node)
-        on_stack.add(node)
-        for target in adjacency.get(node, ()):
-            if target not in index:
-                visit(target)
-                low[node] = min(low[node], low[target])
-            elif target in on_stack:
-                low[node] = min(low[node], index[target])
-        if low[node] != index[node]:
-            return
-        component: list[str] = []
-        while stack:
-            item = stack.pop()
-            on_stack.discard(item)
-            component.append(item)
-            if item == node:
-                break
-        if len(component) > 1:
-            components.append(sorted(component))
-
-    for node in sorted(adjacency):
-        if node not in index:
-            visit(node)
-    return components
+        adjacency.setdefault(edge.source, set()).add(edge.target)
+    return strong_components(adjacency)
 
 
 def _cycle_text(component: list[str]) -> str:
@@ -222,12 +199,14 @@ def _cycle_text(component: list[str]) -> str:
 def _python_init_dirs(repo: Path) -> set[str]:
     """Collect repo-relative directories physically containing __init__.py."""
     dirs: set[str] = set()
-    for init_file in repo.rglob("__init__.py"):
+    for root_str, subdirs, filenames in os.walk(repo):
+        subdirs[:] = [name for name in subdirs if name not in _PRUNED_DIRS]
+        if "__init__.py" not in filenames:
+            continue
+        init_file = Path(root_str) / "__init__.py"
         if not init_file.is_file():
             continue
-        if ".git" in init_file.relative_to(repo).parts:
-            continue
-        parent = init_file.parent.relative_to(repo).as_posix()
+        parent = Path(root_str).relative_to(repo).as_posix()
         dirs.add("" if parent == "." else parent)
     return dirs
 
@@ -284,7 +263,12 @@ def invoke(context: ScanContext) -> CheckResult:
             )
         )
     blockers.extend(_package_blockers(context, paths))
-    return CheckResult(blockers=blockers)
+    coverage = Coverage()
+    for path in paths:
+        language = language_of(path)
+        bucket = coverage.languages.setdefault(language, {"files": 0, "missing": 0})
+        bucket["files"] += 1
+    return CheckResult(blockers=blockers, coverage=coverage)
 
 
 __all__ = ["invoke"]

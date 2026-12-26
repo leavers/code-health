@@ -653,12 +653,14 @@ def _resolve_dep_path(raw_path: str, rel_dir: str, label: str) -> str:
     stripped = raw_path.strip()
     if not stripped:
         raise ConfigError(f"{label} must be non-empty")
+    if posixpath.isabs(stripped) or stripped.startswith("/"):
+        raise ConfigError(f"{label} path {raw_path!r} must be relative")
     resolved = (
         posixpath.normpath(stripped)
         if rel_dir == ""
         else posixpath.normpath(posixpath.join(rel_dir, stripped))
     )
-    if resolved == ".." or resolved.startswith("../"):
+    if resolved == ".." or resolved.startswith(("../", "/")):
         raise ConfigError(f"{label} path {raw_path!r} escapes repository root")
     return resolved
 

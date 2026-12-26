@@ -24,6 +24,9 @@ def test_dependency_direction_reports_cycles_and_respects_ignore_cycles(
     assert len(result.blockers) == 1
     assert result.blockers[0].rule == "dependency-cycle"
     assert "src/a.py" in result.blockers[0].message
+    assert result.coverage is not None
+    assert result.coverage.languages == {"python": {"files": 2, "missing": 0}}
+    assert result.coverage.missing == []
 
     ignored = dependency_direction(
         _context(tmp_path, {"dependency-direction": {"ignore-cycles": ["src/a.py"]}})

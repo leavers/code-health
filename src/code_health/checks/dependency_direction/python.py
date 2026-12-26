@@ -99,10 +99,21 @@ class _RuntimeImportVisitor(ast.NodeVisitor):
         self.imports: list[ast.Import | ast.ImportFrom] = []
 
     def visit_If(self, node: ast.If) -> None:  # noqa: N802
-        """Skip ``if TYPE_CHECKING:`` bodies while still visiting ``orelse``."""
-        if not _is_type_checking_test(node.test):
+        """Skip ``TYPE_CHECKING``-only branches while visiting runtime branches."""
+        if _is_type_checking_test(node.test):
+            for stmt in node.orelse:
+                self.visit(stmt)
+            return
+        if (
+            isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+            and _is_type_checking_test(node.test.operand)
+        ):
             for stmt in node.body:
                 self.visit(stmt)
+            return
+        for stmt in node.body:
+            self.visit(stmt)
         for stmt in node.orelse:
             self.visit(stmt)
 
