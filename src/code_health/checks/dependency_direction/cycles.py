@@ -78,31 +78,6 @@ def _tarjan_step(adj: dict[str, set[str]], state: _TarjanState) -> None:
         state.low[parent] = min(state.low[parent], state.low[node])
 
 
-def _start_scc_nodes(
-    start: int, sub_adj: list[list[int]], rev_adj: list[list[int]]
-) -> set[int]:
-    """Return nodes >= ``start`` mutually reachable with ``start``."""
-    can_back: set[int] = {start}
-    queue = deque([start])
-    while queue:
-        cur = queue.popleft()
-        for prev in rev_adj[cur]:
-            if prev > start and prev not in can_back:
-                can_back.add(prev)
-                queue.append(prev)
-    if len(can_back) < 2:
-        return set()
-    reachable: set[int] = {start}
-    queue = deque([start])
-    while queue:
-        cur = queue.popleft()
-        for nxt in sub_adj[cur]:
-            if nxt in can_back and nxt not in reachable:
-                reachable.add(nxt)
-                queue.append(nxt)
-    return reachable if len(reachable) >= 2 else set()
-
-
 def _can_reach_start(
     node: int, mask: int, start_bit: int, adj_mask: dict[int, int]
 ) -> bool:
@@ -170,7 +145,8 @@ class _CycleSearch:
     """Mutable state for iterative canonical-start cycle-set enumeration."""
 
     limit: int
-    max_steps: int
+    max_steps: int = 0
+    explicit_budget: bool = False
     steps: int = 0
     result: dict[frozenset[str], list[str]] = field(default_factory=dict)
 
@@ -188,6 +164,14 @@ class _CycleSearch:
             )
         self.result[key] = [comp[idx] for idx in path] + [comp[start]]
 
+    def _walk_budget(self, count: int) -> None:
+        """Charge reachability-search visits against the step budget."""
+        self.steps += count
+        if self.steps > self.max_steps:
+            raise ExecutionError(
+                "package dependency cycle search exceeded complexity limit"
+            )
+
     def _step_budget(self) -> None:
         """Increment search step counter and reject runaway traversals."""
         self.steps += 1
@@ -195,6 +179,36 @@ class _CycleSearch:
             raise ExecutionError(
                 "package dependency cycle search exceeded complexity limit"
             )
+
+    def _start_nodes_budgeted(
+        self, start: int, sub_adj: list[list[int]], rev_adj: list[list[int]]
+    ) -> set[int]:
+        """Budgeted mutual-reachability set for ``start`` (>= start only)."""
+        can_back: set[int] = {start}
+        queue = deque([start])
+        visits = 0
+        while queue:
+            cur = queue.popleft()
+            visits += 1 + len(rev_adj[cur])
+            for prev in rev_adj[cur]:
+                if prev > start and prev not in can_back:
+                    can_back.add(prev)
+                    queue.append(prev)
+        self._walk_budget(visits)
+        if len(can_back) < 2:
+            return set()
+        reachable: set[int] = {start}
+        queue = deque([start])
+        visits = 0
+        while queue:
+            cur = queue.popleft()
+            visits += 1 + len(sub_adj[cur])
+            for nxt in sub_adj[cur]:
+                if nxt in can_back and nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+        self._walk_budget(visits)
+        return reachable if len(reachable) >= 2 else set()
 
     def run_component(self, comp: list[str], adj: dict[str, set[str]]) -> None:
         """Enumerate all distinct simple-cycle node sets inside one SCC."""
@@ -209,10 +223,17 @@ class _CycleSearch:
             for v in neighbors:
                 rev_adj[v].append(u)
         edge_count = sum(len(neighbors) for neighbors in sub_adj)
-        floor = max(self.limit * 1000, len(comp) * edge_count * 4, 5_000_000)
+        # Per-SCC floor scales with component size; keep explicit tiny test
+        # budgets so step-cap behavior can be verified cheaply.
+        if not self.explicit_budget:
+            self.max_steps = max(
+                self.max_steps,
+                self.limit * 1000,
+                len(comp) * edge_count * 4,
+                5_000_000,
+            )
         for start in range(len(comp)):
-            self.max_steps = max(self.max_steps, floor)
-            nodes = _start_scc_nodes(start, sub_adj, rev_adj)
+            nodes = self._start_nodes_budgeted(start, sub_adj, rev_adj)
             if not nodes:
                 continue
             local_adj = {u: [v for v in sub_adj[u] if v in nodes] for u in nodes}
@@ -361,10 +382,7 @@ def _cycle_blocker(
         details.append(f"files: {pair_text}")
     suffix = f" ({'; '.join(details)})" if details else ""
     cycle_label = " <-> ".join(ordered)
-    chain_text = (
-        f" [cycle: {' -> '.join(witness)}]" if witness and len(cycle_set) > 2 else ""
-    )
-    message = f"package cycle: {cycle_label}{chain_text}{suffix}"
+    message = f"package cycle: {cycle_label}{suffix}"
     return Blocker(rule=rule, message=message, path=path)
 
 
@@ -422,29 +440,31 @@ def format_cycle_blockers(
     return blockers
 
 
-_LANG_EXTS = {
-    "python": (".py",),
-    "zig": (".zig",),
-    "typescript": (".ts", ".tsx", ".js"),
+_LANG_MATCH = {
+    "python": frozenset({"python"}),
+    "zig": frozenset({"zig"}),
+    "typescript": frozenset({"ts", "tsx", "js"}),
 }
 
 
-def _zig_context_for(
-    repo: Any,
-    limits: Any,
-    extra_known: set[str],
-    base: str,
-) -> Any:
-    """Build a _ZigContext for one config layer with layer-specific settings."""
+def _lang_of(rel: str) -> str:
+    """Classify source extension using `analysis.metrics.language_of`."""
+    from code_health.analysis.metrics import language_of
+
+    return language_of(rel)
+
+
+def _zig_context_for(repo: Any, limits: Any, known: set[str]) -> Any:
+    """Build a Zig context rooted at the repository's `build.zig`.
+
+    Module paths from `build.zig` are repo-relative, matching `known`. Only
+    `include_tests` varies per governing config layer.
+    """
     from . import zig as zig_mod
 
-    # Nested build.zig files (when not overridden at root) are supported via
-    # layer-relative tsconfig/module roots resolved from ``base``.
-    module_root = repo / base if base else repo
-    module_map = zig_mod._parse_build_zig_modules(module_root)
     return zig_mod._ZigContext(
-        known=extra_known,
-        module_map=module_map,
+        known=known,
+        module_map=zig_mod._parse_build_zig_modules(repo),
         include_tests=limits.include_zig_tests,
     )
 
@@ -460,25 +480,23 @@ class _LangRunInput:
 
     def layer_dd(self, base: str) -> Any:
         """Return DependencyDirectionLimits for governing layer ``base``."""
-        cfg = self.cfg_map.get(base)
-        if cfg is not None:
-            return cfg
-        return self.context.root_config.dependency_direction
+        return self.cfg_map[base].dependency_direction
 
     def zig_context(self, base: str) -> Any:
         """Build a cached Zig context for layer ``base``."""
         limits = self.layer_dd(base).zig
-        return _zig_context_for(self.context.repo, limits, self.known, base)
+        return _zig_context_for(self.context.repo, limits, self.known)
 
     def ts_resolver(self, base: str) -> Any:
-        """Build a cached TS resolver for layer ``base``."""
+        """Build a cached TS resolver for layer ``base`` (repo-root paths)."""
         limits = self.layer_dd(base).typescript
-        root = self.context.repo / base if base else self.context.repo
         from . import typescript as typescript_mod
 
         return typescript_mod._Resolver(
             known=self.known,
-            paths=typescript_mod._load_tsconfig_paths(root, limits.tsconfig),
+            paths=typescript_mod._load_tsconfig_paths(
+                self.context.repo, limits.tsconfig
+            ),
         )
 
 
@@ -507,7 +525,7 @@ def _zig_graph_parts(run: _LangRunInput, pkg_lang: str) -> tuple:
     pkg_files: dict[str, list[str]] = {}
     pairs: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for rel in run.pool:
-        base = run.context._governing_base(rel)
+        base = run.context.governing_base(rel)
         if base not in cache:
             cache[base] = run.zig_context(base)
         for target in zig_mod._file_targets(
@@ -529,7 +547,7 @@ def _ts_graph_parts(run: _LangRunInput, pkg_lang: str) -> tuple:
     for rel in run.pool:
         pkg = package_dir(rel, is_python=False, py_init_dirs=set())
         graph.pkg_files.setdefault(pkg, []).append(rel)
-        base = run.context._governing_base(rel)
+        base = run.context.governing_base(rel)
         if base not in cache:
             cache[base] = run.ts_resolver(base)
         typescript_mod._record_file_edges(
@@ -555,13 +573,20 @@ def _run_language(pkg_lang: str, run: _LangRunInput) -> tuple:
     return _GRAPH_BUILDERS[pkg_lang](run, pkg_lang)
 
 
-def _in_pool(
-    context: ScanContext, rel: str, lang_key: str, scopes: dict[str, set[str]]
-) -> bool:
-    """Return True when file is selected by its governing layer's package check."""
-    base = context._governing_base(rel)
-    cfg = getattr(context.config_for(rel).dependency_direction, lang_key)
-    return bool(cfg.package_cycles) and rel in scopes.get(base, set())
+def _eligible_pool(
+    context: ScanContext,
+    pkg_lang: str,
+    by_base: dict[str, Any],
+) -> list[str]:
+    """Collect source files enabled and selected for their governing layer."""
+    pool: list[str] = []
+    for rel in context.files_for("dependency-direction"):
+        if _lang_of(rel) not in _LANG_MATCH[pkg_lang]:
+            continue
+        base = context.governing_base(rel)
+        if getattr(by_base[base].dependency_direction, pkg_lang).package_cycles:
+            pool.append(rel)
+    return sorted(pool)
 
 
 def _collect_patterns(
@@ -579,8 +604,10 @@ def _collect_patterns(
 
 
 def _wholly_under(cs: frozenset[str], base: str) -> bool:
-    """Return True when a cycle's package dirs lie strictly inside `base`."""
-    return "." not in cs and all(pkg.startswith(base + "/") for pkg in cs)
+    """Return True when every package lies in `base` or a descendant directory."""
+    if base == "":
+        return True
+    return all(pkg == base or pkg.startswith(base + "/") for pkg in cs)
 
 
 @dataclass(slots=True)
@@ -623,53 +650,59 @@ def _find_language_cycles(
         pkg_files=pkg_files,
         pkg_file_pairs=witness_pairs(witnesses, pairs),
     )
-    blockers: list[Blocker] = []
+    candidates: list[frozenset[str]] = []
+    ignore_map: dict[frozenset[str], list[str]] = {}
     for cs in witnesses:
         if policy.is_allowed(pkg_lang, cs):
             continue
-        blockers.extend(
-            format_cycle_blockers(
-                rule, [cs], evidence, policy.ignore_patterns(pkg_lang, cs)
-            )
-        )
-    return blockers
+        ignore_map[cs] = policy.ignore_patterns(pkg_lang, cs)
+        candidates.append(cs)
+    by_set = {
+        cs: format_cycle_blockers(rule, [cs], evidence, ignore_map[cs])
+        for cs in candidates
+    }
+    ordered = sorted(candidates, key=lambda cs: (len(cs), sorted(cs)))
+    return [b for cs in ordered for b in by_set[cs]]
 
 
 def package_blockers(context: ScanContext) -> list[Blocker]:
     """Run package-level cross-reference checks across enabled config layers."""
     policy = _LayerCyclePolicy.from_context(context)
     by_base = dict(context.config.layers or [("", context.root_config)])
-    scopes = {
-        base: set(context.layer_files("dependency-direction", base)) for base in by_base
-    }
-    known = set(context.unfiltered_paths())
-    candidates = context.files_for("dependency-direction")
+    # Resolution target set: files physically present in the repo AND selected
+    # by their governing layer for dependency-direction (so explicit `excludes`
+    # remove targets and edges into them, while explicit `includes` can pull in
+    # `.gitignore`-ignored files). `__init__.py` package boundaries stay physical.
+    repo_files = set(context.physical_files())
     blockers: list[Blocker] = []
-    for pkg_lang, exts in _LANG_EXTS.items():
-        pool = [
-            p
-            for p in candidates
-            if p.endswith(exts) and _in_pool(context, p, pkg_lang, scopes)
-        ]
-        if pool:
-            run = _LangRunInput(
-                context=context,
-                pool=pool,
-                known=known,
-                cfg_map={
-                    base: cfg.dependency_direction for base, cfg in by_base.items()
-                },
-            )
-            blockers.extend(_find_language_cycles(pkg_lang, run, policy))
-    return _dedup(blockers)
+    for pkg_lang in _LANG_MATCH:
+        pool = _eligible_pool(context, pkg_lang, by_base)
+        if not pool:
+            continue
+        selected = set(context.files_for("dependency-direction"))
+        selected.update(pool)
+        known = {
+            rel
+            for rel in repo_files & selected
+            if _lang_of(rel) in _LANG_MATCH[pkg_lang]
+        }
+        run = _LangRunInput(
+            context=context,
+            pool=pool,
+            known=known,
+            cfg_map=by_base,
+        )
+        blockers.extend(_find_language_cycles(pkg_lang, run, policy))
+    return _dedup_stable(blockers)
 
 
-def _dedup(blockers: list[Blocker]) -> list[Blocker]:
-    """Return blockers sorted by message without duplicate messages."""
-    seen: set[str] = set()
+def _dedup_stable(blockers: list[Blocker]) -> list[Blocker]:
+    """Deduplicate identical (rule, message, path) while preserving order."""
+    seen: set[tuple[str, str, str | None]] = set()
     unique: list[Blocker] = []
-    for blocker in sorted(blockers, key=lambda item: item.message):
-        if blocker.message not in seen:
-            seen.add(blocker.message)
+    for blocker in blockers:
+        key = (blocker.rule, blocker.message, blocker.path)
+        if key not in seen:
+            seen.add(key)
             unique.append(blocker)
     return unique

@@ -60,37 +60,35 @@ def _spec(patterns: list[str]) -> PathSpec | None:
     return PathSpec.from_lines("gitignore", patterns) if patterns else None
 
 
-def _rules_for_layer(
-    config: Config, check_name: str, base: str = ""
+def _own_rules(
+    cfg: Config, layered: bool, check_name: str, custom_name: str | None
 ) -> tuple[list[str], list[str]]:
-    """Return this layer's own (includes, excludes) for one check."""
-    if config.layer_rules:
-        key = (
-            check_name
-            if check_name in {"common"} or check_name.startswith("custom:")
-            else check_name.replace("-", "_")
-        )
-        return config.layer_rules.get(base, {}).get(key, ([], []))
-    if check_name in config.custom_checks:
-        custom = config.custom_checks[check_name]
-        return custom.includes, custom.excludes
-    section = getattr(config, check_name.replace("-", "_"))
+    """Return layer-own (unmerged) includes/excludes for `check_name`."""
+    if layered:
+        if custom_name is not None:
+            return cfg.layer_rules.get(f"custom:{custom_name}", ([], []))
+        key = "common" if check_name == "common" else check_name.replace("-", "_")
+        return cfg.layer_rules.get(key, ([], []))
+    if custom_name is not None:
+        custom = cfg.custom_checks.get(custom_name)
+        return (custom.includes, custom.excludes) if custom else ([], [])
+    section = getattr(cfg, check_name.replace("-", "_"))
     return section.includes, section.excludes
 
 
-def _layer_rules(
-    layers: list[tuple[str, Config]], check_name: str
+def _chain_rules(
+    layers: list[tuple[str, Config]],
+    layered: bool,
+    check_name: str,
+    custom_name: str | None = None,
 ) -> tuple[list[_LayerRules], list[_LayerRules]]:
-    """Build per-layer check and common rule specs in root-to-leaf order."""
+    """Build root-to-leaf chain rules using each layer's OWN patterns."""
     check_layers: list[_LayerRules] = []
     common_layers: list[_LayerRules] = []
     for base, cfg in layers:
-        inc, exc = _rules_for_layer(cfg, check_name, base)
+        inc, exc = _own_rules(cfg, layered, check_name, custom_name)
         check_layers.append(_LayerRules(base, _spec(inc), _spec(exc)))
-        if cfg.layer_rules:
-            c_inc, c_exc = cfg.layer_rules.get(base, {}).get("common", ([], []))
-        else:
-            c_inc, c_exc = cfg.common.includes, cfg.common.excludes
+        c_inc, c_exc = _own_rules(cfg, layered, "common", None)
         common_layers.append(_LayerRules(base, _spec(c_inc), _spec(c_exc)))
     return check_layers, common_layers
 
@@ -152,40 +150,11 @@ class ScanContext:
 
     def config_for(self, rel: str) -> Config:
         """Return the merged Config whose directory most specifically governs rel."""
-        base = self._governing_base(rel)
+        base = self.governing_base(rel)
         return next((cfg for b, cfg in self._layers if b == base), self.config)
 
-    def layer_files(self, check_name: str, base: str) -> list[str]:
-        """Return files selected for ``check_name`` by layer ``base`` alone.
-
-        Applies only layer ``base``'s own rules to files governed by that layer
-        (not ancestor chains or sibling layers), so a sibling layer's excludes
-        or ``package-cycles = false`` never filter root-layer sources.
-        """
-        cfg = next((c for b, c in self._layers if b == base), self.config)
-        inc, exc = _rules_for_layer(cfg, check_name, base)
-        common_inc, common_exc = (
-            cfg.layer_rules.get(base, {}).get("common", ([], []))
-            if cfg.layer_rules
-            else (cfg.common.includes, cfg.common.excludes)
-        )
-        chain = [_LayerRules(base, _spec(inc), _spec(exc))]
-        common_chain = [_LayerRules(base, _spec(common_inc), _spec(common_exc))]
-        rules = (
-            chain,
-            _has_non_negated_pattern(chain),
-            common_chain,
-            _has_non_negated_pattern(common_chain),
-        )
-        return sorted(
-            entry.rel
-            for entry in self._entries
-            if _layer_rel(entry.rel, base) is not None
-            and self._is_selected(entry, rules)
-            and not entry.is_broken
-        )
-
-    def _governing_base(self, rel: str) -> str:
+    def governing_base(self, rel: str) -> str:
+        """Return base of the deepest config layer governing ``rel``."""
         best_base = ""
         found = False
         for base, _cfg in self._layers:
@@ -194,6 +163,14 @@ class ScanContext:
             ):
                 best_base, found = base, True
         return best_base
+
+    def _ancestor_bases(self, rel: str) -> list[str]:
+        """Return config bases on ``rel``'s ancestor chain, root first."""
+        bases = [
+            base for base, _cfg in self._layers if _layer_rel(rel, base) is not None
+        ]
+        bases.sort(key=lambda b: (len(b), b))
+        return bases
 
     def section_for(self, name: str, rel: str) -> Any:
         """Return a check's settings section for the config governing rel."""
@@ -205,16 +182,27 @@ class ScanContext:
         if cached is not None:
             return list(cached)
 
-        check_chain, common_chain = _layer_rules(self._layers, check_name)
-        check_has_inc = _has_non_negated_pattern(check_chain)
-        common_has_inc = _has_non_negated_pattern(common_chain)
-
+        layered = bool(self.config.layers)
+        custom_name = (
+            check_name
+            if check_name not in BUILTIN_CHECKS and check_name != "common"
+            else None
+        )
+        by_base = dict(self._layers)
         selected: list[str] = []
         for entry in self._entries:
-            if not self._is_selected(
-                entry,
-                (check_chain, check_has_inc, common_chain, common_has_inc),
-            ):
+            chain_bases = self._ancestor_bases(entry.rel)
+            chain_layers = [(b, by_base[b]) for b in chain_bases]
+            check_chain, common_chain = _chain_rules(
+                chain_layers, layered, check_name, custom_name
+            )
+            rules = (
+                check_chain,
+                _has_non_negated_pattern(check_chain),
+                common_chain,
+                _has_non_negated_pattern(common_chain),
+            )
+            if not self._is_selected(entry, rules):
                 continue
             if entry.is_broken:
                 raise ExecutionError(f"broken symlink selected: {entry.rel}")
@@ -253,6 +241,14 @@ class ScanContext:
             if not entry.is_special and entry.rel not in self._git_ignored
         )
 
+    def physical_files(self) -> list[str]:
+        """Return non-special non-broken file paths including gitignored ones."""
+        return sorted(
+            entry.rel
+            for entry in self._entries
+            if not entry.is_special and not entry.is_broken
+        )
+
     def read_text(self, rel: str) -> str:
         """Read UTF-8 text from a selected relative path, raising ExecutionError."""
         target = self.repo / rel
@@ -262,13 +258,12 @@ class ScanContext:
             raise ExecutionError(f"{rel}: {error}") from error
 
 
-def _layer_include_patterns(config: Config) -> list[str]:
+def _layer_include_patterns(config: Config, layered: bool) -> list[str]:
     """Collect include patterns from one layer's own rules or merged config."""
     patterns: list[str] = []
-    if config.layer_rules:
-        for deltas in config.layer_rules.values():
-            for inc, _exc in deltas.values():
-                patterns.extend(inc)
+    if layered:
+        for inc, _exc in config.layer_rules.values():
+            patterns.extend(inc)
     else:
         patterns.extend(config.common.includes)
         for name in BUILTIN_CHECKS:
@@ -280,10 +275,11 @@ def _layer_include_patterns(config: Config) -> list[str]:
 
 def _include_roots(config: Config) -> tuple[str, ...]:
     """Collect literal path prefixes of all include patterns across layers."""
+    layered = bool(config.layers)
     patterns = [
         pattern
-        for cfg in (config.layers or [("", config)])
-        for pattern in _layer_include_patterns(cfg[1])
+        for _base, layer_cfg in (config.layers or [("", config)])
+        for pattern in _layer_include_patterns(layer_cfg, layered)
     ]
     roots: list[str] = []
     for pattern in patterns:

@@ -1008,3 +1008,7 @@ def test_package_cycle_format_shows_witness_chain_and_all_edges() -> None:
     assert "pkg/c/y.zig -> pkg/b/z.zig" in msgs[0].message
     assert "pkg/b/z.zig -> pkg/a/w.zig" in msgs[0].message
     assert "chain: pkg/a -> pkg/c -> pkg/b -> pkg/a" in msgs[0].message
+
+
+def _invoke_toml_repo(tmp_path: Path):
+    return dependency_direction(load_scan_context(tmp_path, load_config(tmp_path)))

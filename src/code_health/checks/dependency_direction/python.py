@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -73,27 +73,29 @@ def _candidate_prefixes(
 def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     """Return import search roots for an absolute import from ``directory``.
 
-    Python 3 absolute imports resolve against package parents and repository
-    root (``sys.path`` entries), never against the importing package itself.
+    For a file inside regular package ``a.b.c`` (each level has ``__init__.py``),
+    Python's absolute import searches the directory *containing the top-level
+    package* (``a``'s parent), never ``a.b`` or ``a``. Only walk through
+    continuous ``__init__.py`` ancestors from ``directory``; non-package
+    directories outside a regular package are searched via sys.path fallback
+    (repository root).
     """
-    roots: list[str] = []
     current = directory
-    in_package = False
-    while True:
-        if current in py_init_dirs:
-            in_package = True
-            parent = current.rsplit("/", 1)[0] if "/" in current else ""
-            if parent not in roots:
-                roots.append(parent)
-            if not current:
-                break
-            current = parent
-            continue
-        if in_package or not current:
-            break
+    while current and current in py_init_dirs:
         parent = current.rsplit("/", 1)[0] if "/" in current else ""
-        roots.append(current)
         current = parent
+    roots: list[str] = []
+    if current and current != directory:
+        roots.append(current)
+    # For non-package directories (namespace packages / sys.path entries like
+    # `src/` with `src/mod_a/sub`), intermediate ancestor directories act as
+    # sys.path roots too, plus the repository root.
+    parent = current
+    while parent:
+        next_parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+        if next_parent not in roots:
+            roots.append(next_parent)
+        parent = next_parent
     if "" not in roots:
         roots.append("")
     return roots
@@ -296,8 +298,16 @@ def find_package_cycles(
 __all__ = ["RULE_NAME", "find_package_cycles"]
 
 
-def _python_init_dirs(repo: Path) -> set[str]:
-    """Collect repo-relative directories physically containing __init__.py."""
+def _python_init_dirs(
+    repo: Path, selected_files: Iterable[str] | None = None
+) -> set[str]:
+    """Collect repo-relative directories containing ``__init__.py``.
+
+    Uses physical `__init__.py` files under non-pruned directories (excluding
+    ``.gitignore``-ignored trees) so package boundaries never shift with
+    `includes`/`excludes` or repository layout changes.
+    """
+    del selected_files
     from code_health.core.config import CommonOptions
 
     dir_excludes = {

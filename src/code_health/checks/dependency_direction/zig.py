@@ -24,7 +24,6 @@ ROOT_SOURCE_RE = re.compile(
     r"root_source_file\s*=\s*"
     r'(?:b?\.path\(\s*"([^"]+)"\s*\)|\.\{\s*\.cwd_relative\s*=\s*"([^"]+)")'
 )
-TEST_BLOCK_RE = re.compile(r'(?<!\.)\btest\b\s*(?:"(?:[^"\\]|\\.)*")?\s*\{')
 ZIG_IMPORT_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
 MODULE_WINDOW_CHARS = 400
 MAX_PAIR_EXAMPLES = 3
@@ -166,6 +165,24 @@ def _blank_keeping_newlines(segment: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in segment)
 
 
+def _match_test_open_brace(content: str, idx: int) -> int | None:
+    """Return index of `{` for a `test ... {` keyword at idx, skipping comments."""
+    pos = idx + 4
+    length = len(content)
+    while pos < length and content[pos].isspace():
+        pos += 1
+    if pos < length and content[pos] == '"':
+        pos = _skip_quoted(content, pos, '"')
+    while pos < length:
+        while pos < length and content[pos].isspace():
+            pos += 1
+        if content.startswith("//", pos):
+            pos = _skip_to_line_end(content, pos)
+            continue
+        break
+    return pos if pos < length and content[pos] == "{" else None
+
+
 def _strip_test_blocks(content: str) -> str:
     """Blank out Zig test blocks while preserving offsets and line numbers."""
     parts: list[str] = []
@@ -177,11 +194,18 @@ def _strip_test_blocks(content: str) -> str:
         if next_idx > idx:
             idx = next_idx
             continue
-        match = TEST_BLOCK_RE.match(content, idx) if content[idx] == "t" else None
-        if match is None:
+        open_idx = (
+            _match_test_open_brace(content, idx)
+            if content.startswith("test", idx)
+            and (
+                idx == 0 or not (content[idx - 1].isalnum() or content[idx - 1] in "_.")
+            )
+            else None
+        )
+        if open_idx is None:
             idx += 1
             continue
-        end = _find_block_end(content, match.end() - 1)
+        end = _find_block_end(content, open_idx)
         parts.append(content[cursor:idx])
         parts.append(_blank_keeping_newlines(content[idx:end]))
         cursor = end

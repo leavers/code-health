@@ -483,3 +483,42 @@ def test_ts_import_type_counts_as_edge(tmp_path: Path) -> None:
         )
     )
     assert any(b.rule == "typescript-package-cycle" for b in result.blockers)
+
+
+def test_r2_nested_tsconfig_paths_resolve_from_repo_root(tmp_path: Path) -> None:
+    files = {
+        "app/.code-health.toml": (
+            "[dependency-direction.typescript]\n"
+            "package-cycles = true\n"
+            'tsconfig = "tsconfig.json"\n'
+        ),
+        "app/tsconfig.json": json.dumps(
+            {"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}
+        ),
+        "app/src/a/out.ts": 'import "@/b/leaf";\n',
+        "app/src/a/leaf.ts": "export const x = 1;\n",
+        "app/src/b/leaf.ts": "export const y = 1;\n",
+        "app/src/b/back.ts": 'import "../a/leaf";\n',
+    }
+    for rel, text in files.items():
+        _write_ts(tmp_path, rel, text)
+    result = dependency_direction(load_scan_context(tmp_path, load_config(tmp_path)))
+    blockers = [b for b in result.blockers if b.rule == "typescript-package-cycle"]
+    assert len(blockers) == 1
+
+
+def test_r2_mts_cts_sources_participate_as_package_sources(tmp_path: Path) -> None:
+    files = {
+        ".code-health.toml": (
+            "[dependency-direction.typescript]\npackage-cycles = true\n"
+        ),
+        "src/a/out.mts": 'import "../b/back";\n',
+        "src/a/leaf.ts": "export const x = 1;\n",
+        "src/b/back.cts": 'import "../a/leaf";\n',
+        "src/b/leaf.ts": "export const y = 1;\n",
+    }
+    for rel, text in files.items():
+        _write_ts(tmp_path, rel, text)
+    result = dependency_direction(load_scan_context(tmp_path, load_config(tmp_path)))
+    blockers = [b for b in result.blockers if b.rule == "typescript-package-cycle"]
+    assert len(blockers) == 1
