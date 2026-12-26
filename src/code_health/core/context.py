@@ -200,7 +200,11 @@ class ScanContext:
 
     def unfiltered_paths(self) -> list[str]:
         """Return non-special file paths without common/check excludes applied."""
-        return sorted({entry.rel for entry in self._entries if not entry.is_special})
+        return sorted(
+            entry.rel
+            for entry in self._entries
+            if not entry.is_special and entry.rel not in self._git_ignored
+        )
 
     def read_text(self, rel: str) -> str:
         """Read UTF-8 text from a selected relative path, raising ExecutionError."""
