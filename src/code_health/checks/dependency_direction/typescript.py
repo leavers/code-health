@@ -111,10 +111,11 @@ def _statement_source(node: Any) -> Any | None:
             if child.type == "string":
                 return child
         return None
+    strings = [child for child in node.children if child.type == "string"]
     if node.child_by_field_name("value") is not None:
         return None
-    strings = [child for child in node.children if child.type == "string"]
-    return strings[-1] if strings else None
+    has_from = any(child.type == "from" for child in node.children)
+    return strings[-1] if has_from and strings else None
 
 
 def _call_specifier_node(node: Any) -> Any | None:

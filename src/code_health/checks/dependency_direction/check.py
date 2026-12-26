@@ -27,20 +27,13 @@ _PRUNED_DIRS = frozenset(
         ".git",
         ".venv",
         ".zig-cache",
-        "venv",
-        "node_modules",
-        "__pycache__",
         "dist",
-        "build",
         "experiments",
+        "node_modules",
         "playwright-report",
         "test-results",
         "zig-out",
         "zig-pkg",
-        ".tox",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
     }
 )
 

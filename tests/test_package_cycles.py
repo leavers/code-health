@@ -149,7 +149,6 @@ def test_python_init_dirs_prunes_ignored_directories(tmp_path: Path) -> None:
             "src/pkg/__init__.py": "",
             ".venv/lib/site/__init__.py": "",
             "node_modules/fake/__init__.py": "",
-            "build/out/__init__.py": "",
         },
     )
     assert _python_init_dirs(tmp_path) == {"src/pkg"}
@@ -786,3 +785,26 @@ def test_zig_member_test_and_fake_imports_ignored(tmp_path: Path) -> None:
         '// @import("../beta/b.zig")\nconst s = "@import(\\"../beta/b.zig\\")";\n',
     )
     assert fake == []
+
+
+def test_build_dir_init_py_not_pruned(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "build/__init__.py": "",
+            "build/sub/__init__.py": "",
+            "build/entry.py": "from build.sub.mod import mod\n",
+            "build/sub/mod.py": "",
+        },
+    )
+    assert "build" in _python_init_dirs(tmp_path)
+    result = dependency_direction(
+        _context(
+            tmp_path,
+            {
+                "common": {"excludes": []},
+                "dependency-direction": {"python": {"package-cycles": True}},
+            },
+        )
+    )
+    assert all(b.rule != "python-package-cycle" for b in result.blockers)

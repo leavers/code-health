@@ -259,6 +259,10 @@ def test_dependency_direction_package_cycle_defaults_and_parsing() -> None:
     assert py.package_cycles is True
     assert py.allow_cycles == [["src/a", "src/b"]]
     assert py.ignore_cycles == ["legacy"]
+    with pytest.raises(ConfigError):
+        parse_config(
+            {"dependency-direction": {"python": {"allow-cycles": [["/abs", "b"]]}}}
+        )
 
 
 @pytest.mark.parametrize(

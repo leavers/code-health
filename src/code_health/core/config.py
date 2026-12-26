@@ -479,6 +479,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         raw_custom = raw_copy.pop("custom_checks")
 
     normalized = _normalize_keys(raw_copy)
+    _resolve_layer_dep_paths(normalized, "")
     has_gtk = "gtk_rules" in normalized
     config = _build(Config, normalized, "config")
     config.gtk_rules.configured = has_gtk

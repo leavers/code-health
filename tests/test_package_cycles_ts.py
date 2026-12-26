@@ -362,6 +362,13 @@ def test_ts_ast_require_dynamic_import_and_reexport(tmp_path: Path) -> None:
     fake_req = 'obj.require("../b/fake");\nconst require = myFn;\n'
     assert _ts_ast_case(tmp_path, fake_req, "fake") == []
     assert _ts_ast_case(tmp_path, 'export default "../b/fake";\n', "fake") == []
+    assert _ts_ast_case(tmp_path, 'export = "../b/fake";\n', "fake") == []
+    assert (
+        _ts_ast_case(
+            tmp_path, '// import "../b/fake";\n/* require("../b/fake"); */\n', "fake"
+        )
+        == []
+    )
     for code, target in (
         ('require("../b/real");\n', "real"),
         ('import("../b/real2");\n', "real2"),
