@@ -215,7 +215,12 @@ class Config:
     # Each Config holds merged options as seen from that config's directory;
     # pattern entries are kept in their original (unrebased) coordinate system.
     layers: list[tuple[str, Config]] = field(default_factory=list)
-    rule_delta: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
+    # Per-layer own (includes, excludes) keyed by layer base and normalized
+    # section key (underscores; `custom:<name>` for custom checks). Keeps each
+    # layer's own patterns separate so sibling layers never leak into root.
+    layer_rules: dict[str, dict[str, tuple[list[str], list[str]]]] = field(
+        default_factory=dict
+    )
 
 
 def _normalize_keys(value: Any) -> Any:
@@ -314,7 +319,11 @@ def _validate_config(config: Config) -> None:
     ):
         _validate_patterns(getattr(ds, name), f"directory-structure.{name}")
 
-    dd = config.dependency_direction
+    _validate_dependency_direction(config.dependency_direction)
+
+
+def _validate_dependency_direction(dd: DependencyDirectionLimits) -> None:
+    """Validate dependency-direction per-language package cycle settings."""
     for lang in _DEP_LANG_SECTIONS:
         _validate_allow_cycles(
             getattr(dd, lang).allow_cycles,
@@ -679,13 +688,28 @@ def _resolve_allow_cycles(entries: list[Any], rel_dir: str, label: str) -> list[
         for pkg in entry:
             if not isinstance(pkg, str):
                 raise ConfigError(f"{label}[{index}] entries must be strings")
-            norm = _resolve_dep_path(pkg, rel_dir, f"{label}[{index}]")
+            norm = _resolve_allow_pkg_path(pkg, rel_dir, f"{label}[{index}]")
             if norm in seen:
                 raise ConfigError(
                     f"{label}[{index}] contains duplicate package {norm!r}"
                 )
             seen.add(norm)
         resolved.append(sorted(seen))
+    return resolved
+
+
+def _resolve_allow_pkg_path(raw_path: str, rel_dir: str, label: str) -> str:
+    """Resolve an allow-cycles package path, allowing `..` into parent packages.
+
+    Nested configs may legitimately reference the parent or repository-root
+    package (e.g. `["..", "a"]`); escaping above the repository root is rejected.
+    """
+    stripped = raw_path.strip()
+    if not stripped or posixpath.isabs(stripped) or stripped.startswith("/"):
+        raise ConfigError(f"{label} path {raw_path!r} must be relative")
+    resolved = posixpath.normpath(posixpath.join(rel_dir, stripped))
+    if resolved == ".." or resolved.startswith(("../", "/")):
+        raise ConfigError(f"{label} path {raw_path!r} escapes repository root")
     return resolved
 
 
@@ -724,23 +748,36 @@ def load_config(directory: Path) -> Config:
     """
     root = directory.resolve()
     files = _collect_config_files(root)
-    merged_raw: dict[str, Any] = {}
-    layers: list[tuple[str, Config]] = []
-
-    root_cfg = parse_config({})
-    root_cfg.rule_delta = {}
-    layers.append(("", root_cfg))
-
+    raw_by_base: dict[str, dict[str, Any]] = {}
     for rel_dir, path in files:
         raw = _normalize_layer_raw(_read_toml_file(path))
         _resolve_layer_dep_paths(raw, rel_dir)
-        if rel_dir == "":
-            layers.pop(0)
-        merged_raw = _merge_layer(merged_raw, raw, is_root=(rel_dir == ""))
-        layer_cfg = parse_config(merged_raw)
-        layer_cfg.rule_delta = _raw_rules(raw)
-        layers.append((rel_dir, layer_cfg))
+        raw_by_base[rel_dir] = raw
 
-    config = layers[-1][1] if layers[-1][0] == "" else parse_config(merged_raw)
+    def chain_raw_for(base: str) -> dict[str, Any]:
+        """Return merged raw config along root-to-base ancestor chain."""
+        chain: dict[str, Any] = {}
+        prefixes = ["/".join(base.split("/")[:i]) for i in range(base.count("/") + 2)]
+        for prefix in prefixes:
+            if prefix in raw_by_base:
+                chain = _merge_layer(chain, raw_by_base[prefix], is_root=(prefix == ""))
+        return chain
+
+    # `config` itself keeps historical full-merge reporting (tests and callers
+    # inspecting root settings see merged values); `layers` stores each layer's
+    # own-ancestor-chain config so `config_for(rel)` never leaks sibling
+    # overrides (e.g. `legacy/package-cycles = false`) into other subtrees.
+    merged_raw: dict[str, Any] = {}
+    for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
+        merged_raw = _merge_layer(merged_raw, raw_by_base[base], is_root=(base == ""))
+
+    layers: list[tuple[str, Config]] = [("", parse_config(raw_by_base.get("", {})))]
+    for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
+        if base:
+            layers.append((base, parse_config(chain_raw_for(base))))
+
+    config = parse_config(merged_raw) if raw_by_base else parse_config({})
     config.layers = layers
+    config.layer_rules = {base: _raw_rules(raw) for base, raw in raw_by_base.items()}
+    config.layer_rules.setdefault("", {})
     return config

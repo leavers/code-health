@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from code_health.checks.dependency_direction import invoke as dependency_direction
-from code_health.checks.dependency_direction.check import _python_init_dirs
-from code_health.checks.dependency_direction.cycles import simple_cycle_sets
+from code_health.checks.dependency_direction.cycles import (
+    PackageCycleQuery,
+    simple_cycle_sets,
+)
 from code_health.checks.dependency_direction.python import (
     RULE_NAME,
-    find_package_cycles,
+    _python_init_dirs,
+)
+from code_health.checks.dependency_direction.python import (
+    find_package_cycles as _py_find_cycles,
 )
 from code_health.checks.dependency_direction.zig import (
-    find_package_cycles as find_zig_package_cycles,
+    find_package_cycles as _zig_find_cycles,
 )
 from code_health.cli import main as cli_main
 from code_health.core.config import (
@@ -20,6 +27,39 @@ from code_health.core.config import (
     parse_config,
 )
 from code_health.core.context import load_scan_context
+from code_health.core.errors import ExecutionError
+
+
+def find_package_cycles(
+    files: list[str],
+    read_text,
+    py_init_dirs: set[str],
+    limits: PackageCycleLimits,
+) -> list:
+    return _py_find_cycles(
+        PackageCycleQuery(
+            files=files,
+            read_text=read_text,
+            limits=limits,
+            init_dirs=py_init_dirs,
+        )
+    )
+
+
+def find_zig_package_cycles(
+    files: list[str],
+    read_text,
+    root: Path,
+    limits: ZigPackageCycleLimits,
+) -> list:
+    return _zig_find_cycles(
+        PackageCycleQuery(
+            files=files,
+            read_text=read_text,
+            root=root,
+            limits=limits,
+        )
+    )
 
 
 def _context(repo: Path, raw: dict | None = None):
@@ -772,6 +812,8 @@ def test_simple_cycle_sets_scale_and_budget() -> None:
     assert len(cycles) == 1 and len(next(iter(cycles))) == 1000
     ring450 = {f"s{i:03d}": {f"s{(i + 1) % 450:03d}"} for i in range(450)}
     assert len(simple_cycle_sets(ring450, limit=100)) == 1
+    with pytest.raises(ExecutionError):
+        simple_cycle_sets(k11, limit=10)
 
 
 def test_zig_member_test_and_fake_imports_ignored(tmp_path: Path) -> None:
@@ -808,3 +850,161 @@ def test_build_dir_init_py_not_pruned(tmp_path: Path) -> None:
         )
     )
     assert all(b.rule != "python-package-cycle" for b in result.blockers)
+
+
+def test_absolute_import_does_not_resolve_sibling_in_package(tmp_path: Path) -> None:
+    # src/a/main.py "import b" must resolve to src/b (root importable module/package),
+    # not src/a/b.py inside the same package a.
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "src/a/__init__.py": "",
+            "src/a/main.py": "import b.mod\n",
+            "src/a/b.py": "VALUE = 1\n",
+            "src/b/__init__.py": "",
+            "src/b/mod.py": "from a.main import thing\n",
+        },
+    )
+    # With PYTHONPATH=src semantics, b.mod is package src/b, so src/b/mod.py importing
+    # a.main creates package cycle between src/a and src/b. If import b wrongly hit
+    # src/a/b.py, there would be no cycle (same package).
+    result = dependency_direction(_py_context(tmp_path))
+    pkg_blockers = [b for b in result.blockers if b.rule == "python-package-cycle"]
+    assert len(pkg_blockers) == 1
+    assert "src/a" in pkg_blockers[0].message and "src/b" in pkg_blockers[0].message
+
+
+def test_nested_config_package_cycles_false_does_not_disable_root(
+    tmp_path: Path,
+) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "src/a/__init__.py": "",
+            "src/a/a.py": "import b.b\n",
+            "src/b/__init__.py": "",
+            "src/b/b.py": "import a.a\n",
+            "legacy/.code-health.toml": (
+                "[dependency-direction.python]\npackage-cycles = false\n"
+            ),
+        },
+    )
+    result = dependency_direction(load_scan_context(tmp_path, load_config(tmp_path)))
+    assert [b.rule for b in result.blockers].count("python-package-cycle") == 1
+
+    # Nested allow-cycles does not whitelist cycles found from root-layer sources.
+    (tmp_path / "src" / ".code-health.toml").write_text(
+        '[dependency-direction.python]\nallow-cycles = [["a", "b"]]\n',
+        encoding="utf-8",
+    )
+    # Both src/a and src/b are governed by src/ layer, so nested whitelist
+    # applies to them.
+    assert all(
+        b.rule != "python-package-cycle"
+        for b in dependency_direction(
+            load_scan_context(tmp_path, load_config(tmp_path))
+        ).blockers
+    )
+    # Cross-layer cycle (root module x <-> src/a): src/ whitelist for ["..", "a"]
+    # resolves inside src's rebased chain to [".", "src/a"], i.e. the root package
+    # `"."` and `src/a`. Even a whitelist naming that pair does not match a cycle
+    # that crosses config layers, so it must still be reported.
+    _write_files(
+        tmp_path,
+        {
+            "x.py": "import src.a.a\n",
+            "src/a/a.py": "import x\n",
+            "src/.code-health.toml": (
+                '[dependency-direction.python]\nallow-cycles = [["..", "a"]]\n'
+            ),
+        },
+    )
+    msgs = [
+        b
+        for b in dependency_direction(
+            load_scan_context(tmp_path, load_config(tmp_path))
+        ).blockers
+        if b.rule == "python-package-cycle"
+    ]
+    assert any(b.path == "x.py" or ". <-> src/a" in b.message for b in msgs), msgs
+
+
+def test_layer_includes_scope_only_their_own_package_sources(tmp_path: Path) -> None:
+    """Layer-specific excludes/limits (include-zig-tests, tsconfig) stay per-source."""
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "sub/.code-health.toml": (
+                '[dependency-direction]\nexcludes = ["**/c/**"]\n'
+            ),
+            "src/a/__init__.py": "",
+            "src/a/a.py": "import b.b\n",
+            "src/b/__init__.py": "",
+            "src/b/b.py": "import a.a\n",
+            "sub/c/__init__.py": "",
+            "sub/c/c.py": "import sub.d.d\n",
+            "sub/d/__init__.py": "",
+            "sub/d/d.py": "import sub.c.c\n",
+        },
+    )
+    result = dependency_direction(load_scan_context(tmp_path, load_config(tmp_path)))
+    pkg = [b for b in result.blockers if b.rule == "python-package-cycle"]
+    # sub/c is excluded by sub/ layer's own excludes; root src/a<->src/b remains.
+    assert len(pkg) == 1
+    assert "src/a" in pkg[0].message
+
+
+def test_zig_build_module_ignores_comments(tmp_path: Path) -> None:
+    from code_health.checks.dependency_direction.zig import _parse_build_zig_modules
+
+    _write_files(
+        tmp_path,
+        {
+            "build.zig": (
+                '// _ = b.addModule("fake", .{\n'
+                '//   .root_source_file = b.path("src/fake.zig") });\n'
+                '/* _ = b.addModule("fake2", .{\n'
+                '   .root_source_file = b.path("src/fake2.zig") }); */\n'
+                '_ = b.addModule("real", .{\n'
+                '  .root_source_file = b.path("src/real.zig") });\n'
+            )
+        },
+    )
+    assert _parse_build_zig_modules(tmp_path) == {"real": "src/real.zig"}
+
+
+def test_package_cycle_format_shows_witness_chain_and_all_edges() -> None:
+    from code_health.checks.dependency_direction.cycles import (
+        CycleEvidence,
+        format_cycle_blockers,
+    )
+
+    cs = frozenset({"pkg/a", "pkg/b", "pkg/c"})
+    msgs = format_cycle_blockers(
+        "zig-package-cycle",
+        [cs],
+        CycleEvidence(
+            witnesses={cs: ["pkg/a", "pkg/c", "pkg/b", "pkg/a"]},
+            pkg_files={"pkg/a": ["pkg/a/x.zig"]},
+            pkg_file_pairs={
+                cs: [
+                    ("pkg/a/x.zig", "pkg/c/y.zig"),
+                    ("pkg/c/y.zig", "pkg/b/z.zig"),
+                    ("pkg/b/z.zig", "pkg/a/w.zig"),
+                ]
+            },
+        ),
+        [],
+    )
+    assert "pkg/c/y.zig -> pkg/b/z.zig" in msgs[0].message
+    assert "pkg/b/z.zig -> pkg/a/w.zig" in msgs[0].message
+    assert "chain: pkg/a -> pkg/c -> pkg/b -> pkg/a" in msgs[0].message

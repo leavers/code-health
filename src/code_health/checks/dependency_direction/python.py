@@ -3,30 +3,37 @@
 from __future__ import annotations
 
 import ast
-import posixpath
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from code_health.core.config import PackageCycleLimits
 from code_health.core.models import Blocker
 
 from .cycles import (
-    CycleEvidence,
-    format_cycle_blockers,
+    GraphParts,
+    PackageCycleQuery,
+    package_cycle_blockers,
     package_dir,
-    simple_cycle_sets,
+    rel_join,
 )
 
 RULE_NAME = "python-package-cycle"
 
-
-def _join_prefix(directory: str, relative: str) -> str | None:
-    """Join a repository-relative directory and suffix without escaping root."""
-    raw = f"{directory}/{relative}" if directory else relative
-    normalized = posixpath.normpath(raw)
-    if normalized == ".." or normalized.startswith("../"):
-        return None
-    return "" if normalized == "." else normalized
+PRUNED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        ".zig-cache",
+        "dist",
+        "experiments",
+        "node_modules",
+        "playwright-report",
+        "test-results",
+        "zig-out",
+        "zig-pkg",
+    }
+)
 
 
 def _climb(directory: str, steps: int) -> str | None:
@@ -39,7 +46,9 @@ def _climb(directory: str, steps: int) -> str | None:
     return "/".join(parts)
 
 
-def _candidate_prefixes(source: str, level: int, module: str) -> list[str]:
+def _candidate_prefixes(
+    source: str, level: int, module: str, py_init_dirs: set[str]
+) -> list[str]:
     """Return ordered candidate module path prefixes for one Python import."""
     directory = source.rsplit("/", 1)[0] if "/" in source else ""
     rel_module = module.replace(".", "/")
@@ -49,19 +58,45 @@ def _candidate_prefixes(source: str, level: int, module: str) -> list[str]:
             return []
         if not rel_module:
             return [base]
-        joined = _join_prefix(base, rel_module)
+        joined = rel_join(base, rel_module)
         return [joined] if joined is not None else []
     if not rel_module:
         return []
     prefixes: list[str] = []
-    root = directory
-    while True:
-        joined = _join_prefix(root, rel_module)
+    for root in _absolute_roots(directory, py_init_dirs):
+        joined = rel_join(root, rel_module)
         if joined is not None:
             prefixes.append(joined)
-        if not root:
-            return prefixes
-        root = root.rsplit("/", 1)[0] if "/" in root else ""
+    return prefixes
+
+
+def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
+    """Return import search roots for an absolute import from ``directory``.
+
+    Python 3 absolute imports resolve against package parents and repository
+    root (``sys.path`` entries), never against the importing package itself.
+    """
+    roots: list[str] = []
+    current = directory
+    in_package = False
+    while True:
+        if current in py_init_dirs:
+            in_package = True
+            parent = current.rsplit("/", 1)[0] if "/" in current else ""
+            if parent not in roots:
+                roots.append(parent)
+            if not current:
+                break
+            current = parent
+            continue
+        if in_package or not current:
+            break
+        parent = current.rsplit("/", 1)[0] if "/" in current else ""
+        roots.append(current)
+        current = parent
+    if "" not in roots:
+        roots.append("")
+    return roots
 
 
 def _best_module(prefix: str, known: set[str]) -> str | None:
@@ -72,15 +107,6 @@ def _best_module(prefix: str, known: set[str]) -> str | None:
         if candidate in known:
             return candidate
     return None
-
-
-def resolve_python(source: str, level: int, module: str, known: set[str]) -> list[str]:
-    """Resolve a Python module reference to its best matching known file."""
-    for prefix in _candidate_prefixes(source, level, module):
-        match = _best_module(prefix, known)
-        if match is not None:
-            return [match]
-    return []
 
 
 def _is_type_checking_test(test: ast.expr) -> bool:
@@ -126,28 +152,52 @@ class _RuntimeImportVisitor(ast.NodeVisitor):
         self.imports.append(node)
 
 
+@dataclass(slots=True, frozen=True)
+class _PythonImportEnv:
+    """Resolution environment for Python module specifiers."""
+
+    source: str
+    known: set[str]
+    py_init_dirs: set[str]
+
+
+def _resolve_python_in(env: _PythonImportEnv, level: int, module: str) -> list[str]:
+    """Resolve a Python reference inside a prepared environment."""
+    prefixes = _candidate_prefixes(env.source, level, module, env.py_init_dirs)
+    for prefix in prefixes:
+        match = _best_module(prefix, env.known)
+        if match is not None:
+            return [match]
+    return []
+
+
 def _resolve_import_node(
-    source: str, node: ast.Import | ast.ImportFrom, known: set[str]
+    env: _PythonImportEnv, node: ast.Import | ast.ImportFrom
 ) -> list[str]:
     """Resolve one runtime import AST node to zero or more known file paths."""
     if isinstance(node, ast.Import):
         targets: list[str] = []
         for alias in node.names:
-            targets.extend(resolve_python(source, 0, alias.name, known))
+            targets.extend(_resolve_python_in(env, 0, alias.name))
         return targets
 
     module = node.module or ""
     level = node.level
-    targets = resolve_python(source, level, module, known)
+    targets = _resolve_python_in(env, level, module)
     for alias in node.names:
         if alias.name == "*":
             continue
         sub_module = f"{module}.{alias.name}" if module else alias.name
-        targets.extend(resolve_python(source, level, sub_module, known))
+        targets.extend(_resolve_python_in(env, level, sub_module))
     return targets
 
 
-def _file_targets(source: str, content: str, known: set[str]) -> list[str]:
+def _file_targets(
+    source: str,
+    content: str,
+    known: set[str],
+    py_init_dirs: set[str],
+) -> list[str]:
     """Parse one Python file and return deduplicated runtime import targets."""
     try:
         tree = ast.parse(content, filename=source)
@@ -157,8 +207,9 @@ def _file_targets(source: str, content: str, known: set[str]) -> list[str]:
     visitor.visit(tree)
     seen: set[str] = set()
     targets: list[str] = []
+    env = _PythonImportEnv(source=source, known=known, py_init_dirs=py_init_dirs)
     for node in visitor.imports:
-        for target in _resolve_import_node(source, node, known):
+        for target in _resolve_import_node(env, node):
             if target not in seen:
                 seen.add(target)
                 targets.append(target)
@@ -193,10 +244,11 @@ def _build_package_graph(
     files: list[str],
     read_text: Callable[[str], str],
     py_init_dirs: set[str],
+    known_files: list[str] | None = None,
 ) -> _PackageGraph:
     """Map Python files to packages and collect cross-package runtime import edges."""
     ordered = sorted(files)
-    known = set(ordered)
+    known = set(known_files) if known_files is not None else set(ordered)
     pkg_of: dict[str, str] = {}
     pkg_files: dict[str, list[str]] = {}
     for rel in ordered:
@@ -205,60 +257,71 @@ def _build_package_graph(
         pkg_files.setdefault(pkg, []).append(rel)
 
     graph = _PackageGraph(pkg_of=pkg_of, pkg_files=pkg_files)
+    for rel in known:
+        if rel not in pkg_of:
+            pkg_of[rel] = package_dir(rel, is_python=True, py_init_dirs=py_init_dirs)
     for source in ordered:
-        for target in _file_targets(source, read_text(source), known):
+        for target in _file_targets(source, read_text(source), known, py_init_dirs):
             graph.add_edge(source, target)
     return graph
 
 
-def _cycle_file_pairs(
-    witnesses: dict[frozenset[str], list[str]],
-    to_report: list[frozenset[str]],
-    pair_examples: dict[tuple[str, str], list[tuple[str, str]]],
-) -> dict[frozenset[str], list[tuple[str, str]]]:
-    """Select one representative file edge per step along each witness cycle."""
-    result: dict[frozenset[str], list[tuple[str, str]]] = {}
-    for cycle_set in to_report:
-        witness = witnesses[cycle_set]
-        pairs: list[tuple[str, str]] = []
-        for index in range(len(witness) - 1):
-            examples = pair_examples.get((witness[index], witness[index + 1]))
-            if examples:
-                pairs.append(examples[0])
-        result[cycle_set] = pairs
-    return result
+def _make_builder(py_init_dirs: set[str]) -> Callable:
+    """Return a graph builder closure bound to ``py_init_dirs``."""
+
+    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
+        """Build Python package adjacency, file map, and sample pairs."""
+        graph = _build_package_graph(files, read_text, py_init_dirs)
+        return graph.adj, graph.pkg_files, graph.pair_examples
+
+    return graph_builder
 
 
 def find_package_cycles(
-    files: list[str],
-    read_text: Callable[[str], str],
-    py_init_dirs: set[str],
-    limits: PackageCycleLimits,
+    query: PackageCycleQuery,
 ) -> list[Blocker]:
     """Find Python package-level cross-reference cycles.
 
     Args:
-        files: Repository-relative POSIX paths of Python files selected for checks.
-        read_text: Callable reading the text contents of a repo-relative file path.
-        py_init_dirs: Directories containing ``__init__.py`` (``""`` for root).
-        limits: Per-language package cycle whitelist and ignore configuration.
+        query: Package files, reader, and package-cycle limits.
 
     Returns:
         Deterministic ``python-package-cycle`` blockers for disallowed cycle sets.
     """
-    if not files:
+    if not query.files:
         return []
-    graph = _build_package_graph(files, read_text, py_init_dirs)
-    witnesses = simple_cycle_sets(graph.adj)
-    allowed = {frozenset(entry) for entry in limits.allow_cycles}
-    to_report = [cycle_set for cycle_set in witnesses if cycle_set not in allowed]
-    pkg_file_pairs = _cycle_file_pairs(witnesses, to_report, graph.pair_examples)
-    evidence = CycleEvidence(
-        witnesses=witnesses,
-        pkg_files=graph.pkg_files,
-        pkg_file_pairs=pkg_file_pairs,
-    )
-    return format_cycle_blockers(RULE_NAME, to_report, evidence, limits.ignore_cycles)
+    return package_cycle_blockers(RULE_NAME, query, _make_builder(query.init_dirs))
 
 
-__all__ = ["RULE_NAME", "find_package_cycles", "resolve_python"]
+__all__ = ["RULE_NAME", "find_package_cycles"]
+
+
+def _python_init_dirs(repo: Path) -> set[str]:
+    """Collect repo-relative directories physically containing __init__.py."""
+    from code_health.core.config import CommonOptions
+
+    dir_excludes = {
+        item.rstrip("/") for item in CommonOptions().excludes if item.endswith("/")
+    } | {
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".git",
+    }
+    dirs: set[str] = set()
+    for root_str, subdirs, filenames in os.walk(repo):
+        subdirs[:] = [
+            name
+            for name in subdirs
+            if name not in dir_excludes and name not in PRUNED_DIRS
+        ]
+        if "__init__.py" not in filenames:
+            continue
+        init_file = Path(root_str) / "__init__.py"
+        if not init_file.is_file():
+            continue
+        parent = Path(root_str).relative_to(repo).as_posix()
+        dirs.add("" if parent == "." else parent)
+    return dirs

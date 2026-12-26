@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
 
 from code_health.analysis.metrics import language_of
 from code_health.core.context import ScanContext
 from code_health.core.models import Blocker, CheckResult, Coverage
 
-from . import python as python_mod
-from . import typescript as typescript_mod
-from . import zig as zig_mod
-from .cycles import strong_components
+from .cycles import package_blockers, strong_components
 
 TS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\(\s*)["']([^"']+)["']""")
 PY_FROM = re.compile(r"^\s*from\s+(\.*)([\w.]*)\s+import\s+", re.M)
@@ -22,20 +17,6 @@ PY_IMPORT = re.compile(r"^\s*import\s+([\w.]+)", re.M)
 ZIG_IMPORT = re.compile(r"""@import\(\s*"([^"]+)"\s*\)""")
 TS_EXTENSIONS = (".ts", ".tsx", ".js", ".mjs", ".cjs")
 SUPPORTED_LANGUAGES = {"ts", "tsx", "js", "python", "zig"}
-_PRUNED_DIRS = frozenset(
-    {
-        ".git",
-        ".venv",
-        ".zig-cache",
-        "dist",
-        "experiments",
-        "node_modules",
-        "playwright-report",
-        "test-results",
-        "zig-out",
-        "zig-pkg",
-    }
-)
 
 
 @dataclass(slots=True, frozen=True)
@@ -195,50 +176,6 @@ def _cycle_text(component: list[str]) -> str:
     return " -> ".join([*component, component[0]])
 
 
-def _python_init_dirs(repo: Path) -> set[str]:
-    """Collect repo-relative directories physically containing __init__.py."""
-    dirs: set[str] = set()
-    for root_str, subdirs, filenames in os.walk(repo):
-        subdirs[:] = [name for name in subdirs if name not in _PRUNED_DIRS]
-        if "__init__.py" not in filenames:
-            continue
-        init_file = Path(root_str) / "__init__.py"
-        if not init_file.is_file():
-            continue
-        parent = Path(root_str).relative_to(repo).as_posix()
-        dirs.add("" if parent == "." else parent)
-    return dirs
-
-
-def _package_blockers(context: ScanContext, paths: list[str]) -> list[Blocker]:
-    """Run enabled per-language package cross-reference checks."""
-    cfg = context.config.dependency_direction
-    blockers: list[Blocker] = []
-    if cfg.python.package_cycles:
-        py_files = [path for path in paths if language_of(path) == "python"]
-        init_dirs = _python_init_dirs(context.repo)
-        blockers.extend(
-            python_mod.find_package_cycles(
-                py_files, context.read_text, init_dirs, cfg.python
-            )
-        )
-    if cfg.zig.package_cycles:
-        zig_files = [path for path in paths if language_of(path) == "zig"]
-        blockers.extend(
-            zig_mod.find_package_cycles(
-                zig_files, context.read_text, context.repo, cfg.zig
-            )
-        )
-    if cfg.typescript.package_cycles:
-        ts_files = [path for path in paths if language_of(path) in {"ts", "tsx", "js"}]
-        blockers.extend(
-            typescript_mod.find_package_cycles(
-                ts_files, context.read_text, context.repo, cfg.typescript
-            )
-        )
-    return blockers
-
-
 def invoke(context: ScanContext) -> CheckResult:
     """Report file-level and enabled package-level import cycles."""
     paths = [
@@ -261,7 +198,7 @@ def invoke(context: ScanContext) -> CheckResult:
                 path=component[0],
             )
         )
-    blockers.extend(_package_blockers(context, paths))
+    blockers.extend(package_blockers(context))
     coverage = Coverage()
     for path in paths:
         language = language_of(path)

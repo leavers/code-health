@@ -12,10 +12,11 @@ from code_health.core.config import ZigPackageCycleLimits
 from code_health.core.models import Blocker
 
 from .cycles import (
-    CycleEvidence,
-    format_cycle_blockers,
+    GraphParts,
+    PackageCycleQuery,
+    package_cycle_blockers,
     package_dir,
-    simple_cycle_sets,
+    rel_join,
 )
 
 ADD_MODULE_RE = re.compile(r'addModule\(\s*"([^"]+)"')
@@ -38,19 +39,41 @@ class _ZigContext:
     include_tests: bool
 
 
-def _join_path(directory: str, relative: str) -> str | None:
-    """Join a repository-relative POSIX path, rejecting climbs past root."""
-    joined = posixpath.normpath(posixpath.join(directory, relative.replace("\\", "/")))
-    if joined == ".." or joined.startswith("../"):
-        return None
-    return "" if joined == "." else joined
+def _blank_range(out: list[str], start: int, end: int) -> None:
+    """Replace non-newline characters in out[start:end] with spaces."""
+    for pos in range(start, end):
+        if out[pos] != "\n":
+            out[pos] = " "
 
 
-def _module_window_end(content: str, start: int, next_start: int) -> int:
-    """Bound the text window searched for one addModule root_source_file."""
-    end = min(len(content), start + MODULE_WINDOW_CHARS, next_start)
-    semicolon = content.find(";", start, end)
-    return semicolon if semicolon != -1 else end
+def _comment_end(content: str, idx: int) -> int | None:
+    """Return exclusive end index of a comment starting at idx, else None."""
+    pair = content[idx : idx + 2]
+    if pair in ("//", "\\\\"):
+        return _skip_to_line_end(content, idx)
+    if pair == "/*":
+        close = content.find("*/", idx + 2)
+        return len(content) if close == -1 else close + 2
+    return None
+
+
+def _mask_zig_comments(content: str) -> str:
+    """Blank ``//`` and ``/* */`` comments while preserving string literals."""
+    out = list(content)
+    length = len(content)
+    idx = 0
+    while idx < length:
+        ch = content[idx]
+        if ch in ('"', "'"):
+            idx = _skip_quoted(content, idx, ch)
+            continue
+        end = _comment_end(content, idx) if ch in ("/", "\\") else None
+        if end is not None:
+            _blank_range(out, idx, end)
+            idx = end
+            continue
+        idx += 1
+    return "".join(out)
 
 
 def _parse_build_zig_modules(root: Path) -> dict[str, str]:
@@ -59,9 +82,10 @@ def _parse_build_zig_modules(root: Path) -> dict[str, str]:
     if not build_zig.is_file():
         return {}
     try:
-        content = build_zig.read_text(encoding="utf-8", errors="replace")
+        raw = build_zig.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
+    content = _mask_zig_comments(raw)
     matches = list(ADD_MODULE_RE.finditer(content))
     modules: dict[str, str] = {}
     for index, match in enumerate(matches):
@@ -76,6 +100,13 @@ def _parse_build_zig_modules(root: Path) -> dict[str, str]:
         normalized = posixpath.normpath(raw_path.replace("\\", "/"))
         modules[match.group(1)] = normalized
     return modules
+
+
+def _module_window_end(content: str, start: int, next_start: int) -> int:
+    """Bound the text window searched for one addModule root_source_file."""
+    end = min(len(content), start + MODULE_WINDOW_CHARS, next_start)
+    semicolon = content.find(";", start, end)
+    return semicolon if semicolon != -1 else end
 
 
 def _skip_quoted(content: str, idx: int, quote: str) -> int:
@@ -165,10 +196,10 @@ def _resolve_zig_path(source: str, specifier: str, known: set[str]) -> str | Non
     """Resolve a Zig import path against the file directory or its ancestors."""
     directory = posixpath.dirname(source)
     if specifier.startswith("."):
-        candidate = _join_path(directory, specifier)
+        candidate = rel_join(directory, specifier)
         return candidate if candidate in known else None
     while True:
-        candidate = _join_path(directory, specifier)
+        candidate = rel_join(directory, specifier)
         if candidate in known:
             return candidate
         if not directory:
@@ -253,49 +284,28 @@ def _build_package_graph(
     return pkg_adj, pkg_files, pair_examples
 
 
-def _cycle_file_pairs(
-    witnesses: dict[frozenset[str], list[str]],
-    to_report: list[frozenset[str]],
-    pair_examples: dict[tuple[str, str], list[tuple[str, str]]],
-) -> dict[frozenset[str], list[tuple[str, str]]]:
-    """Select one representative file pair per edge of each witness cycle."""
-    result: dict[frozenset[str], list[tuple[str, str]]] = {}
-    for cycle_set in to_report:
-        witness = witnesses.get(cycle_set, [])
-        edge_pairs: list[tuple[str, str]] = []
-        for src_pkg, dst_pkg in zip(witness, witness[1:]):
-            examples = pair_examples.get((src_pkg, dst_pkg))
-            if examples:
-                edge_pairs.append(examples[0])
-        result[cycle_set] = edge_pairs
-    return result
+def _make_builder(context: _ZigContext) -> Callable:
+    """Return a graph builder closure bound to a Zig context."""
+
+    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
+        """Build Zig package adjacency, file map, and sample pairs."""
+        return _build_package_graph(files, read_text, context)
+
+    return graph_builder
 
 
 def find_package_cycles(
-    files: list[str],
-    read_text: Callable[[str], str],
-    root: Path,
-    limits: ZigPackageCycleLimits,
+    query: PackageCycleQuery,
 ) -> list[Blocker]:
     """Find Zig package-level cross-reference cycles."""
+    limits = query.limits
+    assert isinstance(limits, ZigPackageCycleLimits)
     context = _ZigContext(
-        known=set(files),
-        module_map=_parse_build_zig_modules(root),
+        known=set(query.files),
+        module_map=_parse_build_zig_modules(query.root),
         include_tests=limits.include_zig_tests,
     )
-    pkg_adj, pkg_files, pair_examples = _build_package_graph(files, read_text, context)
-    witnesses = simple_cycle_sets(pkg_adj)
-    allowed = {frozenset(entry) for entry in limits.allow_cycles}
-    to_report = [cycle_set for cycle_set in witnesses if cycle_set not in allowed]
-    pkg_file_pairs = _cycle_file_pairs(witnesses, to_report, pair_examples)
-    evidence = CycleEvidence(
-        witnesses=witnesses,
-        pkg_files=pkg_files,
-        pkg_file_pairs=pkg_file_pairs,
-    )
-    return format_cycle_blockers(
-        "zig-package-cycle", to_report, evidence, limits.ignore_cycles
-    )
+    return package_cycle_blockers("zig-package-cycle", query, _make_builder(context))
 
 
 __all__ = ["find_package_cycles"]

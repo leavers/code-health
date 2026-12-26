@@ -60,15 +60,17 @@ def _spec(patterns: list[str]) -> PathSpec | None:
     return PathSpec.from_lines("gitignore", patterns) if patterns else None
 
 
-def _rules_for_layer(config: Config, check_name: str) -> tuple[list[str], list[str]]:
+def _rules_for_layer(
+    config: Config, check_name: str, base: str = ""
+) -> tuple[list[str], list[str]]:
     """Return this layer's own (includes, excludes) for one check."""
-    if config.rule_delta or config.layers:
+    if config.layer_rules:
         key = (
-            f"custom:{check_name}"
-            if check_name in config.custom_checks
+            check_name
+            if check_name in {"common"} or check_name.startswith("custom:")
             else check_name.replace("-", "_")
         )
-        return config.rule_delta.get(key, ([], []))
+        return config.layer_rules.get(base, {}).get(key, ([], []))
     if check_name in config.custom_checks:
         custom = config.custom_checks[check_name]
         return custom.includes, custom.excludes
@@ -83,10 +85,10 @@ def _layer_rules(
     check_layers: list[_LayerRules] = []
     common_layers: list[_LayerRules] = []
     for base, cfg in layers:
-        inc, exc = _rules_for_layer(cfg, check_name)
+        inc, exc = _rules_for_layer(cfg, check_name, base)
         check_layers.append(_LayerRules(base, _spec(inc), _spec(exc)))
-        if cfg.rule_delta or cfg.layers:
-            c_inc, c_exc = cfg.rule_delta.get("common", ([], []))
+        if cfg.layer_rules:
+            c_inc, c_exc = cfg.layer_rules.get(base, {}).get("common", ([], []))
         else:
             c_inc, c_exc = cfg.common.includes, cfg.common.excludes
         common_layers.append(_LayerRules(base, _spec(c_inc), _spec(c_exc)))
@@ -143,17 +145,55 @@ class ScanContext:
         """Return configured layers (root-only default when unlayered)."""
         return self.config.layers or [("", self.config)]
 
+    @property
+    def root_config(self) -> Config:
+        """Return the root-only layer config (never merged with nested layers)."""
+        return next((cfg for base, cfg in self._layers if not base), self.config)
+
     def config_for(self, rel: str) -> Config:
         """Return the merged Config whose directory most specifically governs rel."""
+        base = self._governing_base(rel)
+        return next((cfg for b, cfg in self._layers if b == base), self.config)
+
+    def layer_files(self, check_name: str, base: str) -> list[str]:
+        """Return files selected for ``check_name`` by layer ``base`` alone.
+
+        Applies only layer ``base``'s own rules to files governed by that layer
+        (not ancestor chains or sibling layers), so a sibling layer's excludes
+        or ``package-cycles = false`` never filter root-layer sources.
+        """
+        cfg = next((c for b, c in self._layers if b == base), self.config)
+        inc, exc = _rules_for_layer(cfg, check_name, base)
+        common_inc, common_exc = (
+            cfg.layer_rules.get(base, {}).get("common", ([], []))
+            if cfg.layer_rules
+            else (cfg.common.includes, cfg.common.excludes)
+        )
+        chain = [_LayerRules(base, _spec(inc), _spec(exc))]
+        common_chain = [_LayerRules(base, _spec(common_inc), _spec(common_exc))]
+        rules = (
+            chain,
+            _has_non_negated_pattern(chain),
+            common_chain,
+            _has_non_negated_pattern(common_chain),
+        )
+        return sorted(
+            entry.rel
+            for entry in self._entries
+            if _layer_rel(entry.rel, base) is not None
+            and self._is_selected(entry, rules)
+            and not entry.is_broken
+        )
+
+    def _governing_base(self, rel: str) -> str:
         best_base = ""
-        best_cfg = self.config
         found = False
-        for base, cfg in self._layers:
+        for base, _cfg in self._layers:
             if _layer_rel(rel, base) is not None and (
                 not found or len(base) > len(best_base)
             ):
-                best_base, best_cfg, found = base, cfg, True
-        return best_cfg
+                best_base, found = base, True
+        return best_base
 
     def section_for(self, name: str, rel: str) -> Any:
         """Return a check's settings section for the config governing rel."""
@@ -222,19 +262,29 @@ class ScanContext:
             raise ExecutionError(f"{rel}: {error}") from error
 
 
+def _layer_include_patterns(config: Config) -> list[str]:
+    """Collect include patterns from one layer's own rules or merged config."""
+    patterns: list[str] = []
+    if config.layer_rules:
+        for deltas in config.layer_rules.values():
+            for inc, _exc in deltas.values():
+                patterns.extend(inc)
+    else:
+        patterns.extend(config.common.includes)
+        for name in BUILTIN_CHECKS:
+            patterns.extend(getattr(config, name.replace("-", "_")).includes)
+        for custom in config.custom_checks.values():
+            patterns.extend(custom.includes)
+    return patterns
+
+
 def _include_roots(config: Config) -> tuple[str, ...]:
     """Collect literal path prefixes of all include patterns across layers."""
-    patterns: list[str] = []
-    configs = [cfg for _base, cfg in config.layers] if config.layers else [config]
-    for cfg in configs:
-        for inc, _exc in cfg.rule_delta.values():
-            patterns.extend(inc)
-        if not cfg.layers and not cfg.rule_delta:
-            patterns.extend(cfg.common.includes)
-            for name in BUILTIN_CHECKS:
-                patterns.extend(getattr(cfg, name.replace("-", "_")).includes)
-            for custom in cfg.custom_checks.values():
-                patterns.extend(custom.includes)
+    patterns = [
+        pattern
+        for cfg in (config.layers or [("", config)])
+        for pattern in _layer_include_patterns(cfg[1])
+    ]
     roots: list[str] = []
     for pattern in patterns:
         cleaned = pattern.lstrip("/")

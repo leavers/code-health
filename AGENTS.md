@@ -38,7 +38,7 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 │   ├── cli.py            # CLI argument parsing and entry point
 │   ├── dimensions.py     # unified built-in/custom scheduler
 │   └── preflight.py      # tool and git preflight checks
-├── tests/                # pytest suite grouped by core/, custom/, general_checks/, gtk_checks/
+├── tests/                # pytest suite grouped by core/, custom/, dependency_direction/, general_checks/, gtk_checks/
 ├── .gitignore
 ├── .python-version
 ├── AGENTS.md

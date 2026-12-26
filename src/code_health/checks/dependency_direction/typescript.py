@@ -16,7 +16,13 @@ from tree_sitter_language_pack import get_parser
 from code_health.core.config import TypeScriptPackageCycleLimits
 from code_health.core.models import Blocker
 
-from .cycles import CycleEvidence, format_cycle_blockers, package_dir, simple_cycle_sets
+from .cycles import (
+    GraphParts,
+    PackageCycleQuery,
+    package_cycle_blockers,
+    package_dir,
+    rel_join,
+)
 
 TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 _JS_EXTENSIONS = (".jsx", ".js", ".mjs", ".cjs")
@@ -50,21 +56,13 @@ class _PackageGraph:
     edge_examples: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
 
 
-def _join_rel(directory: str, relative: str) -> str | None:
-    """Join a repository-relative POSIX path, rejecting climbs past root."""
-    cleaned = relative.replace("\\", "/")
-    joined = posixpath.normpath(
-        posixpath.join(directory, cleaned) if directory else cleaned
-    )
-    if joined == ".." or joined.startswith(("../", "/")):
-        return None
-    return "" if joined == "." else joined
-
-
 def _match_known(base: str, known: set[str]) -> str | None:
     """Return the first known TS/JS file matching base, extension, or index."""
     if not base:
-        return None
+        return next(
+            (f"index{ext}" for ext in TS_EXTENSIONS if f"index{ext}" in known),
+            None,
+        )
     candidates = (
         base,
         *(f"{base}{ext}" for ext in TS_EXTENSIONS),
@@ -187,7 +185,7 @@ def _decode_tsconfig(tsconfig_path: Path) -> dict[str, object] | None:
     """Read and parse tsconfig JSON (with JSONC comment and trailing comma support)."""
     try:
         raw = tsconfig_path.read_text(encoding="utf-8")
-    except OSError:
+    except OSError, UnicodeDecodeError:
         return None
     try:
         parsed = json.loads(raw)
@@ -235,7 +233,7 @@ def _load_tsconfig_paths(root: Path, tsconfig_rel: str) -> _TsConfigPaths:
     tsconfig_dir = posixpath.dirname(tsconfig_rel)
     base_url = options.get("baseUrl")
     if isinstance(base_url, str) and base_url.strip():
-        base_dir = _join_rel(tsconfig_dir, base_url)
+        base_dir = rel_join(tsconfig_dir, base_url)
         if base_dir is None:
             return _TsConfigPaths()
     else:
@@ -256,14 +254,25 @@ def _match_path_pattern(pattern: str, specifier: str) -> str | None:
     return specifier[len(prefix) : end]
 
 
+def _pattern_priority(pattern: str) -> tuple[int, int]:
+    """Sort key: exact patterns first, then longest literal prefix."""
+    if "*" not in pattern:
+        return (0, len(pattern))
+    prefix = pattern.split("*", 1)[0]
+    return (1, -len(prefix))
+
+
 def _resolve_tsconfig_specifier(specifier: str, resolver: _Resolver) -> str | None:
     """Resolve a non-relative specifier via tsconfig compilerOptions.paths."""
-    for pattern, targets in resolver.paths.entries:
+    for pattern, targets in sorted(
+        resolver.paths.entries,
+        key=lambda entry: _pattern_priority(entry[0]),
+    ):
         matched = _match_path_pattern(pattern, specifier)
         if matched is None:
             continue
         for target in targets:
-            base = _join_rel(resolver.paths.base_dir, target.replace("*", matched))
+            base = rel_join(resolver.paths.base_dir, target.replace("*", matched))
             if base is None:
                 continue
             hit = _match_known(base, resolver.known)
@@ -275,7 +284,7 @@ def _resolve_tsconfig_specifier(specifier: str, resolver: _Resolver) -> str | No
 def _resolve_specifier(source: str, specifier: str, resolver: _Resolver) -> str | None:
     """Resolve a relative or tsconfig-aliased TS/JS specifier to a known file."""
     if specifier.startswith("."):
-        base = _join_rel(posixpath.dirname(source), specifier)
+        base = rel_join(posixpath.dirname(source), specifier)
         return _match_known(base, resolver.known) if base is not None else None
     if not resolver.paths.entries:
         return None
@@ -287,7 +296,6 @@ def _record_file_edges(
 ) -> None:
     """Extract imports from one file and add cross-package edges to graph."""
     src_pkg = package_dir(source, is_python=False, py_init_dirs=set())
-    graph.pkg_files.setdefault(src_pkg, []).append(source)
     for specifier in _extract_specifiers(source, content):
         target = _resolve_specifier(source, specifier, resolver)
         if target is None:
@@ -299,45 +307,36 @@ def _record_file_edges(
         graph.edge_examples.setdefault((src_pkg, dst_pkg), (source, target))
 
 
-def _cycle_file_pairs(
-    witness: list[str],
-    edge_examples: dict[tuple[str, str], tuple[str, str]],
-) -> list[tuple[str, str]]:
-    """Collect one representative file edge per hop in a witness package cycle."""
-    pairs: list[tuple[str, str]] = []
-    for src_pkg, dst_pkg in zip(witness, witness[1:]):
-        example = edge_examples.get((src_pkg, dst_pkg))
-        if example is not None:
-            pairs.append(example)
-    return pairs
-
-
 def find_package_cycles(
-    files: list[str],
-    read_text: Callable[[str], str],
-    root: Path,
-    limits: TypeScriptPackageCycleLimits,
+    query: PackageCycleQuery,
 ) -> list[Blocker]:
     """Find TypeScript/JavaScript package-level cross-reference cycles."""
+    limits = query.limits
+    assert isinstance(limits, TypeScriptPackageCycleLimits)
     resolver = _Resolver(
-        known=set(files),
-        paths=_load_tsconfig_paths(root, limits.tsconfig),
+        known=set(query.files),
+        paths=_load_tsconfig_paths(query.root, limits.tsconfig),
     )
-    graph = _PackageGraph()
-    for rel in sorted(files):
-        _record_file_edges(rel, read_text(rel), resolver, graph)
-    witnesses = simple_cycle_sets(graph.adj)
-    allowed = {frozenset(entry) for entry in limits.allow_cycles}
-    to_report = [node_set for node_set in witnesses if node_set not in allowed]
-    pkg_file_pairs = {
-        node_set: _cycle_file_pairs(witnesses[node_set], graph.edge_examples)
-        for node_set in to_report
-    }
-    evidence = CycleEvidence(
-        witnesses=witnesses,
-        pkg_files=graph.pkg_files,
-        pkg_file_pairs=pkg_file_pairs,
+
+    return package_cycle_blockers(
+        "typescript-package-cycle", query, _make_builder(resolver)
     )
-    return format_cycle_blockers(
-        "typescript-package-cycle", to_report, evidence, limits.ignore_cycles
-    )
+
+
+def _make_builder(resolver: _Resolver) -> Callable:
+    """Return a graph builder closure bound to a TS resolver."""
+
+    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
+        """Build TS package adjacency, file map, and sample file pairs."""
+        graph = _PackageGraph()
+        for rel in sorted(files):
+            graph.pkg_files.setdefault(
+                package_dir(rel, is_python=False, py_init_dirs=set()), []
+            ).append(rel)
+            _record_file_edges(rel, read_text(rel), resolver, graph)
+        return graph.adj, graph.pkg_files, graph.edge_examples
+
+    return graph_builder
+
+
+__all__ = ["find_package_cycles"]

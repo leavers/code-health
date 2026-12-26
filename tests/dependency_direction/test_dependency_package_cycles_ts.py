@@ -4,11 +4,20 @@ import json
 from pathlib import Path
 
 from code_health.checks.dependency_direction import invoke as dependency_direction
+from code_health.checks.dependency_direction.cycles import PackageCycleQuery
 from code_health.checks.dependency_direction.typescript import (
-    find_package_cycles as find_ts_package_cycles,
+    find_package_cycles as _ts_find_cycles,
 )
 from code_health.core.config import TypeScriptPackageCycleLimits, load_config
 from code_health.core.context import load_scan_context
+
+
+def find_ts_package_cycles(
+    files: list[str], read_text, root: Path, limits: TypeScriptPackageCycleLimits
+) -> list:
+    return _ts_find_cycles(
+        PackageCycleQuery(files=files, read_text=read_text, root=root, limits=limits)
+    )
 
 
 def _write_ts(repo: Path, rel: str, content: str) -> None:
@@ -382,3 +391,95 @@ def test_ts_ast_require_dynamic_import_and_reexport(tmp_path: Path) -> None:
         tmp_path, 'const el = <div>{import("../b/ui")}</div>;\n', "ui", "tsx"
     )
     assert len(tsx) == 1 and "src/a/entry.tsx -> src/b/ui.ts" in tsx[0].message
+
+
+def test_tsconfig_paths_longest_prefix_and_exact_win(tmp_path: Path) -> None:
+    _write_ts(
+        tmp_path,
+        "tsconfig.json",
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {
+                        "@/*": ["src/*"],
+                        "@/shared/*": ["lib/*"],
+                        "@shared/exact": ["exact_src/exact.ts"],
+                    },
+                }
+            }
+        ),
+    )
+    _write_ts(tmp_path, "src/shared/util.ts", "export const v = 1;\n")
+    _write_ts(tmp_path, "lib/util.ts", "export const v = 1;\n")
+    _write_ts(tmp_path, "src/a/entry.ts", 'import "@/shared/util";\n')
+    from code_health.checks.dependency_direction.typescript import (
+        _load_tsconfig_paths,
+        _resolve_specifier,
+        _Resolver,
+    )
+
+    paths = _load_tsconfig_paths(tmp_path, "tsconfig.json")
+    resolver = _Resolver(
+        known={"src/a/entry.ts", "src/shared/util.ts", "lib/util.ts"}, paths=paths
+    )
+    assert (
+        _resolve_specifier("src/a/entry.ts", "@/shared/util", resolver) == "lib/util.ts"
+    )
+    assert _resolve_specifier("src/a/entry.ts", "@/other", resolver) is None
+    # Exact alias beats wildcard
+    _write_ts(tmp_path, "exact_src/exact.ts", "export const x = 1;\n")
+    r2 = _Resolver(known=resolver.known | {"exact_src/exact.ts"}, paths=paths)
+    assert (
+        _resolve_specifier("src/a/entry.ts", "@shared/exact", r2)
+        == "exact_src/exact.ts"
+    )
+
+
+def test_ts_parent_import_resolves_root_index_cycle(tmp_path: Path) -> None:
+    _write_ts(tmp_path, "index.ts", 'import "./sub/back";\n')
+    _write_ts(tmp_path, "sub/back.ts", 'import "..";\n')
+    result = dependency_direction(
+        load_scan_context(
+            tmp_path,
+            __import__(
+                "code_health.core.config", fromlist=["parse_config"]
+            ).parse_config(
+                {"dependency-direction": {"typescript": {"package-cycles": True}}}
+            ),
+        )
+    )
+    hits = [b for b in result.blockers if b.rule == "typescript-package-cycle"]
+    assert len(hits) == 1
+    assert ". <-> sub" in hits[0].message
+
+
+def test_tsconfig_invalid_utf8_falls_back_without_crash(tmp_path: Path) -> None:
+    from code_health.checks.dependency_direction.typescript import _load_tsconfig_paths
+
+    (tmp_path / "tsconfig.json").write_bytes(b"{\xff\xfe")
+    assert _load_tsconfig_paths(tmp_path, "tsconfig.json").entries == ()
+
+
+def test_ts_import_type_counts_as_edge(tmp_path: Path) -> None:
+    _write_ts(
+        tmp_path,
+        "src/a/a.ts",
+        'import type { B } from "../b/b";\nexport type A = string;\n',
+    )
+    _write_ts(
+        tmp_path,
+        "src/b/b.ts",
+        'import type { A } from "../a/a";\nexport type B = string;\n',
+    )
+    from code_health.core.config import parse_config
+
+    result = dependency_direction(
+        load_scan_context(
+            tmp_path,
+            parse_config(
+                {"dependency-direction": {"typescript": {"package-cycles": True}}}
+            ),
+        )
+    )
+    assert any(b.rule == "typescript-package-cycle" for b in result.blockers)

@@ -345,7 +345,10 @@ def test_nested_dependency_direction_merges_and_rebases_allow_cycles(
     root_py = ctx.config_for("top.py").dependency_direction.python
     sub_py = ctx.config_for("src/c/mod.py").dependency_direction.python
     assert root_py.allow_cycles == [["src/a", "src/b"]]
-    assert sub_py.allow_cycles == [["src/a", "src/b"], ["src/c", "src/d"]]
+    assert set(map(tuple, sub_py.allow_cycles)) == {
+        ("src/a", "src/b"),
+        ("src/c", "src/d"),
+    }
 
 
 def test_nested_package_cycles_false_preserves_parent_allow_cycles(
