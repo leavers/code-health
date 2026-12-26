@@ -7,7 +7,11 @@ import posixpath
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
+
+from tree_sitter_language_pack import get_parser
 
 from code_health.core.config import TypeScriptPackageCycleLimits
 from code_health.core.models import Blocker
@@ -15,12 +19,7 @@ from code_health.core.models import Blocker
 from .cycles import CycleEvidence, format_cycle_blockers, package_dir, simple_cycle_sets
 
 TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
-TS_SPECIFIER = re.compile(
-    r"""(?<![.\w$])(?:from\s+|import\s*\(\s*|require\(\s*|import\s+)["']([^"']+)["']"""
-)
-_TS_TOKEN = re.compile(
-    r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/"""
-)
+_JS_EXTENSIONS = (".jsx", ".js", ".mjs", ".cjs")
 _JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
 _TRAILING_COMMA = re.compile(r",\s*([}\]])")
@@ -74,12 +73,93 @@ def _match_known(base: str, known: set[str]) -> str | None:
     return next((item for item in candidates if item in known), None)
 
 
-def _strip_ts_comments(text: str) -> str:
-    """Remove // and /* */ comments outside quoted or template TS/JS strings."""
-    return _TS_TOKEN.sub(
-        lambda match: match.group(0) if match.group(0)[0] in {"'", '"', "`"} else " ",
-        text,
-    )
+@lru_cache(maxsize=3)
+def _cached_parser(parser_name: str) -> Any:
+    """Return a cached tree-sitter parser for TS/TSX/JS import extraction."""
+    return get_parser(parser_name)  # type: ignore[arg-type]
+
+
+def _parser_name(source: str) -> str:
+    """Select the tree-sitter parser name matching a file extension."""
+    suffix = posixpath.splitext(source)[1].lower()
+    if suffix == ".tsx":
+        return "tsx"
+    if suffix in _JS_EXTENSIONS:
+        return "javascript"
+    return "typescript"
+
+
+def _string_literal_value(node: Any | None) -> str | None:
+    """Strip matching surrounding quotes from a TS/JS string AST node."""
+    if node is None or node.type != "string" or node.text is None:
+        return None
+    raw = node.text.decode("utf-8", errors="replace")
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+        return raw[1:-1]
+    return None
+
+
+def _statement_source(node: Any) -> Any | None:
+    """Return the module source string node for an import or export statement."""
+    source = node.child_by_field_name("source")
+    if source is not None:
+        return source
+    if node.type == "import_statement":
+        for child in node.children:
+            if child.type == "import_require_clause":
+                return child.child_by_field_name("source")
+            if child.type == "string":
+                return child
+        return None
+    if node.child_by_field_name("value") is not None:
+        return None
+    strings = [child for child in node.children if child.type == "string"]
+    return strings[-1] if strings else None
+
+
+def _call_specifier_node(node: Any) -> Any | None:
+    """Return the first string argument node of a dynamic import() or require()."""
+    func = node.child_by_field_name("function")
+    if func is None:
+        return None
+    is_dynamic_import = func.type == "import"
+    is_require = func.type == "identifier" and func.text == b"require"
+    if not (is_dynamic_import or is_require):
+        return None
+    args = node.child_by_field_name("arguments")
+    if args is None:
+        return None
+    for child in args.named_children:
+        if child.type == "comment":
+            continue
+        return child if child.type == "string" else None
+    return None
+
+
+def _node_specifier(node: Any) -> Any | None:
+    """Return the specifier string node if an AST node represents a dependency."""
+    if node.type in {"import_statement", "export_statement"}:
+        return _statement_source(node)
+    if node.type == "call_expression":
+        return _call_specifier_node(node)
+    return None
+
+
+def _extract_specifiers(source: str, content: str) -> list[str]:
+    """Extract unique import/export/require/dynamic-import specifiers via AST."""
+    tree = _cached_parser(_parser_name(source)).parse(content.encode("utf-8"))
+    seen: set[str] = set()
+    ordered: list[str] = []
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        value = _string_literal_value(_node_specifier(node))
+        if value and value not in seen:
+            seen.add(value)
+            ordered.append(value)
+        if node.child_count:
+            stack.extend(reversed(node.children))
+    return ordered
 
 
 def _strip_jsonc_comments(text: str) -> str:
@@ -207,7 +287,7 @@ def _record_file_edges(
     """Extract imports from one file and add cross-package edges to graph."""
     src_pkg = package_dir(source, is_python=False, py_init_dirs=set())
     graph.pkg_files.setdefault(src_pkg, []).append(source)
-    for specifier in TS_SPECIFIER.findall(_strip_ts_comments(content)):
+    for specifier in _extract_specifiers(source, content):
         target = _resolve_specifier(source, specifier, resolver)
         if target is None:
             continue

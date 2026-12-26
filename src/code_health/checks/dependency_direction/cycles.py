@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -13,33 +14,166 @@ MAX_CYCLE_SETS = 50_000
 
 
 @dataclass(slots=True)
-class _CycleSearch:
-    """Mutable state for canonical-start simple-cycle enumeration."""
+class _TarjanState:
+    """Mutable bookkeeping for iterative Tarjan SCC traversal."""
 
-    adj: dict[str, set[str]]
-    index_of: dict[str, int]
+    index: dict[str, int] = field(default_factory=dict)
+    low: dict[str, int] = field(default_factory=dict)
+    stack: list[str] = field(default_factory=list)
+    on_stack: set[str] = field(default_factory=set)
+    call_stack: list[tuple[str, list[str], int]] = field(default_factory=list)
+    components: list[list[str]] = field(default_factory=list)
+    counter: int = 0
+
+
+def _pop_scc(root: str, state: _TarjanState) -> list[str]:
+    """Pop one strongly connected component rooted at ``root``."""
+    component: list[str] = []
+    while state.stack:
+        item = state.stack.pop()
+        state.on_stack.discard(item)
+        component.append(item)
+        if item == root:
+            break
+    return sorted(component)
+
+
+def _tarjan_push(node: str, adj: dict[str, set[str]], state: _TarjanState) -> None:
+    """Initialize and push one node onto the iterative Tarjan call stack."""
+    state.index[node] = state.low[node] = state.counter
+    state.counter += 1
+    state.stack.append(node)
+    state.on_stack.add(node)
+    neighbors = [
+        target
+        for target in sorted(adj.get(node, ()))
+        if target != node and target in adj
+    ]
+    state.call_stack.append((node, neighbors, 0))
+
+
+def _tarjan_step(adj: dict[str, set[str]], state: _TarjanState) -> None:
+    """Advance one frame on the iterative Tarjan call stack."""
+    node, neighbors, pos = state.call_stack[-1]
+    if pos < len(neighbors):
+        target = neighbors[pos]
+        state.call_stack[-1] = (node, neighbors, pos + 1)
+        if target not in state.index:
+            _tarjan_push(target, adj, state)
+        elif target in state.on_stack:
+            state.low[node] = min(state.low[node], state.index[target])
+        return
+    state.call_stack.pop()
+    if state.low[node] == state.index[node]:
+        component = _pop_scc(node, state)
+        if len(component) >= 2:
+            state.components.append(component)
+    if state.call_stack:
+        parent = state.call_stack[-1][0]
+        state.low[parent] = min(state.low[parent], state.low[node])
+
+
+def _start_scc_nodes(
+    start: int, sub_adj: list[list[int]], rev_adj: list[list[int]]
+) -> set[int]:
+    """Return nodes >= ``start`` mutually reachable with ``start``."""
+    can_back: set[int] = {start}
+    queue = deque([start])
+    while queue:
+        cur = queue.popleft()
+        for prev in rev_adj[cur]:
+            if prev > start and prev not in can_back:
+                can_back.add(prev)
+                queue.append(prev)
+    if len(can_back) < 2:
+        return set()
+    reachable: set[int] = {start}
+    queue = deque([start])
+    while queue:
+        cur = queue.popleft()
+        for nxt in sub_adj[cur]:
+            if nxt in can_back and nxt not in reachable:
+                reachable.add(nxt)
+                queue.append(nxt)
+    return reachable if len(reachable) >= 2 else set()
+
+
+def _can_reach_start(
+    node: int, mask: int, start_bit: int, adj_mask: dict[int, int]
+) -> bool:
+    """Return whether ``node`` can reach ``start`` without revisiting ``mask``."""
+    if adj_mask[node] & start_bit:
+        return True
+    seen = mask
+    queue = [node]
+    while queue:
+        avail = adj_mask[queue.pop()]
+        if avail & start_bit:
+            return True
+        nxt_bits = avail & ~seen
+        if not nxt_bits:
+            continue
+        seen |= nxt_bits
+        while nxt_bits:
+            lsb = nxt_bits & -nxt_bits
+            nxt_bits ^= lsb
+            queue.append(lsb.bit_length() - 1)
+    return False
+
+
+def _adj_bitmasks(local_adj: dict[int, list[int]]) -> dict[int, int]:
+    """Encode each vertex's outgoing neighbors as an integer bitmask."""
+    masks: dict[int, int] = {}
+    for node, neighbors in local_adj.items():
+        bits = 0
+        for nxt in neighbors:
+            bits |= 1 << nxt
+        masks[node] = bits
+    return masks
+
+
+@dataclass(slots=True)
+class _StartState:
+    """Per-start traversal state for iterative cycle-set enumeration."""
+
+    start_bit: int
+    adj_mask: dict[int, int]
+    seen_states: set[tuple[int, int]]
+    path: list[int]
+    call_stack: list[tuple[int, int, int]]
+
+    def try_push(self, nxt: int, mask: int, branch_count: int) -> None:
+        """Push ``nxt`` when unvisited, unseen as a state, and still reaching start."""
+        bit = 1 << nxt
+        if mask & bit:
+            return
+        next_mask = mask | bit
+        state = (nxt, next_mask)
+        if state in self.seen_states:
+            return
+        self.seen_states.add(state)
+        if branch_count > 1 and not _can_reach_start(
+            nxt, next_mask, self.start_bit, self.adj_mask
+        ):
+            return
+        self.path.append(nxt)
+        self.call_stack.append((nxt, next_mask, 0))
+
+
+@dataclass(slots=True)
+class _CycleSearch:
+    """Mutable state for iterative canonical-start cycle-set enumeration."""
+
     limit: int
     max_steps: int
     steps: int = 0
     result: dict[frozenset[str], list[str]] = field(default_factory=dict)
-    start: str = ""
-    start_idx: int = 0
-    stack: list[str] = field(default_factory=list)
-    on_path: set[str] = field(default_factory=set)
 
-    def run(self, start: str) -> None:
-        """Enumerate simple cycles whose minimum-index vertex is start."""
-        self.start = start
-        self.start_idx = self.index_of[start]
-        self.stack = [start]
-        self.on_path = {start}
-        self._dfs(start)
-
-    def _record(self) -> None:
+    def _record(self, comp: list[str], path: list[int], start: int) -> None:
         """Store one canonical witness cycle and enforce the cardinality cap."""
-        if len(self.stack) < 2:
+        if len(path) < 2:
             return
-        key = frozenset(self.stack)
+        key = frozenset(comp[idx] for idx in path)
         if key in self.result:
             return
         if len(self.result) >= self.limit:
@@ -47,70 +181,79 @@ class _CycleSearch:
                 f"too many package cycle combinations (>{self.limit}); "
                 "narrow the package scope or configure excludes"
             )
-        self.result[key] = [*self.stack, self.start]
+        self.result[key] = [comp[idx] for idx in path] + [comp[start]]
 
-    def _dfs(self, node: str) -> None:
-        """Walk neighbors at or after start_idx without repeating path vertices."""
+    def _step_budget(self) -> None:
+        """Increment search step counter and reject runaway traversals."""
         self.steps += 1
         if self.steps > self.max_steps:
             raise ExecutionError(
                 "package dependency cycle search exceeded complexity limit"
             )
-        for nxt in sorted(self.adj.get(node, ())):
-            if nxt == node:
+
+    def run_component(self, comp: list[str], adj: dict[str, set[str]]) -> None:
+        """Enumerate all distinct simple-cycle node sets inside one SCC."""
+        comp_set = set(comp)
+        idx_of = {node: idx for idx, node in enumerate(comp)}
+        sub_adj = [
+            [idx_of[v] for v in sorted(adj.get(u, ())) if v in comp_set and v != u]
+            for u in comp
+        ]
+        rev_adj: list[list[int]] = [[] for _ in comp]
+        for u, neighbors in enumerate(sub_adj):
+            for v in neighbors:
+                rev_adj[v].append(u)
+        edge_count = sum(len(neighbors) for neighbors in sub_adj)
+        floor = max(self.limit * 1000, len(comp) * edge_count * 4, 5_000_000)
+        for start in range(len(comp)):
+            self.max_steps = max(self.max_steps, floor)
+            nodes = _start_scc_nodes(start, sub_adj, rev_adj)
+            if not nodes:
                 continue
-            if nxt == self.start:
-                self._record()
+            local_adj = {u: [v for v in sub_adj[u] if v in nodes] for u in nodes}
+            self._run_start(comp, start, local_adj)
+
+    def _run_start(
+        self, comp: list[str], start: int, local_adj: dict[int, list[int]]
+    ) -> None:
+        """Explore simple cycles with minimum index ``start`` iteratively."""
+        start_bit = 1 << start
+        state = _StartState(
+            start_bit=start_bit,
+            adj_mask=_adj_bitmasks(local_adj),
+            seen_states={(start, start_bit)},
+            path=[start],
+            call_stack=[(start, start_bit, 0)],
+        )
+        seen_cycles: set[int] = set()
+        while state.call_stack:
+            self._step_budget()
+            node, mask, pos = state.call_stack[-1]
+            neighbors = local_adj[node]
+            if pos >= len(neighbors):
+                state.call_stack.pop()
+                state.path.pop()
                 continue
-            if nxt in self.on_path or self.index_of.get(nxt, -1) < self.start_idx:
+            nxt = neighbors[pos]
+            state.call_stack[-1] = (node, mask, pos + 1)
+            if nxt == start:
+                if mask not in seen_cycles:
+                    self._record(comp, state.path, start)
+                    seen_cycles.add(mask)
                 continue
-            self.on_path.add(nxt)
-            self.stack.append(nxt)
-            self._dfs(nxt)
-            self.stack.pop()
-            self.on_path.remove(nxt)
+            state.try_push(nxt, mask, len(neighbors))
 
 
 def strong_components(adj: dict[str, set[str]]) -> list[list[str]]:
     """Return sorted non-trivial strongly connected components (size >= 2)."""
-    index: dict[str, int] = {}
-    low: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    components: list[list[str]] = []
-    counter = 0
-
-    def visit(node: str) -> None:
-        """Explore a node and emit non-trivial SCCs."""
-        nonlocal counter
-        index[node] = low[node] = counter
-        counter += 1
-        stack.append(node)
-        on_stack.add(node)
-        for target in sorted(adj.get(node, ())):
-            if target == node or target not in adj:
-                continue
-            if target not in index:
-                visit(target)
-                low[node] = min(low[node], low[target])
-            elif target in on_stack:
-                low[node] = min(low[node], index[target])
-        if low[node] != index[node]:
-            return
-        component: list[str] = []
-        while stack:
-            item = stack.pop()
-            on_stack.discard(item)
-            component.append(item)
-            if item == node:
-                break
-        if len(component) >= 2:
-            components.append(sorted(component))
-
+    state = _TarjanState()
     for node in sorted(adj):
-        if node not in index:
-            visit(node)
-    return components
+        if node in state.index:
+            continue
+        _tarjan_push(node, adj, state)
+        while state.call_stack:
+            _tarjan_step(adj, state)
+    return state.components
 
 
 def simple_cycle_sets(
@@ -118,21 +261,15 @@ def simple_cycle_sets(
 ) -> dict[frozenset[str], list[str]]:
     """Map each distinct simple-cycle node set (size >= 2) to one witness cycle.
 
-    Self-loops are ignored. Prunes acyclic subgraphs via Tarjan SCCs.
-    Raises ExecutionError if distinct node sets exceed ``limit`` or DFS step
-    budget is exhausted.
+    Self-loops are ignored. Prunes acyclic subgraphs via iterative Tarjan SCCs
+    and per-start reachability, and deduplicates ``(node, visited_mask)``
+    states. Raises ExecutionError if distinct node sets exceed ``limit`` or the
+    search step budget is exhausted.
     """
-    max_steps = max(limit * 200, 100_000)
-    search = _CycleSearch(adj={}, index_of={}, limit=limit, max_steps=max_steps)
+    max_steps = max(limit * 1000, 5_000_000)
+    search = _CycleSearch(limit=limit, max_steps=max_steps)
     for component in strong_components(adj):
-        comp_set = set(component)
-        search.adj = {
-            node: {nxt for nxt in adj.get(node, ()) if nxt in comp_set and nxt != node}
-            for node in component
-        }
-        search.index_of = {node: idx for idx, node in enumerate(component)}
-        for start in component:
-            search.run(start)
+        search.run_component(component, adj)
     return search.result
 
 

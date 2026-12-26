@@ -23,7 +23,7 @@ ROOT_SOURCE_RE = re.compile(
     r"root_source_file\s*=\s*"
     r'(?:b?\.path\(\s*"([^"]+)"\s*\)|\.\{\s*\.cwd_relative\s*=\s*"([^"]+)")'
 )
-TEST_BLOCK_RE = re.compile(r'\btest\b\s*(?:"(?:[^"\\]|\\.)*")?\s*\{')
+TEST_BLOCK_RE = re.compile(r'(?<!\.)\btest\b\s*(?:"(?:[^"\\]|\\.)*")?\s*\{')
 ZIG_IMPORT_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
 MODULE_WINDOW_CHARS = 400
 MAX_PAIR_EXAMPLES = 3
@@ -186,11 +186,28 @@ def _resolve_specifier(source: str, specifier: str, context: _ZigContext) -> str
     return _resolve_zig_path(source, specifier, context.known)
 
 
+def _extract_zig_imports(content: str) -> list[str]:
+    """Extract @import specifiers while skipping comments and string literals."""
+    imports: list[str] = []
+    length = len(content)
+    idx = 0
+    while idx < length:
+        if content[idx] == "@":
+            match = ZIG_IMPORT_RE.match(content, idx)
+            if match is not None:
+                imports.append(match.group(1))
+                idx = match.end()
+                continue
+        next_idx = _skip_zig_token(content, idx)
+        idx = next_idx if next_idx > idx else idx + 1
+    return imports
+
+
 def _file_targets(source: str, content: str, context: _ZigContext) -> list[str]:
     """Extract resolved target files imported by one Zig source file."""
     scanned = content if context.include_tests else _strip_test_blocks(content)
     targets: list[str] = []
-    for specifier in ZIG_IMPORT_RE.findall(scanned):
+    for specifier in _extract_zig_imports(scanned):
         target = _resolve_specifier(source, specifier, context)
         if target is not None:
             targets.append(target)
