@@ -45,6 +45,30 @@ def _ancestor_dirs(rel: str) -> list[str]:
     return dirs
 
 
+def _info_exclude_path(root: Path) -> Path:
+    """Locate info/exclude in the git common dir (works inside linked worktrees)."""
+    dot_git = root / ".git"
+    git_dir = dot_git
+    if dot_git.is_file():
+        try:
+            line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+        except OSError, IndexError:
+            return dot_git / "info" / "exclude"
+        if line.startswith("gitdir:"):
+            candidate = Path(line.split(":", 1)[1].strip())
+            git_dir = (
+                candidate if candidate.is_absolute() else (root / candidate).resolve()
+            )
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file():
+            try:
+                common_rel = commondir_file.read_text(encoding="utf-8").strip()
+                git_dir = (git_dir / common_rel).resolve()
+            except OSError:
+                pass
+    return git_dir / "info" / "exclude"
+
+
 def dir_ignored_by_pathspec(root: Path, rel: str) -> bool:
     """Check whether a directory path matches gitignore-style rules.
 
@@ -53,7 +77,7 @@ def dir_ignored_by_pathspec(root: Path, rel: str) -> bool:
     """
     target = rel.rstrip("/") + "/"
     global_spec = _read_spec(_global_ignore_path())
-    info_spec = _read_spec(root / ".git" / "info" / "exclude")
+    info_spec = _read_spec(_info_exclude_path(root))
     dir_specs = _load_dir_specs(root, [rel.rstrip("/")])
 
     state = _apply_spec(global_spec, target, False)
@@ -93,7 +117,7 @@ def pathspec_ignored_set(root: Path, paths: list[str]) -> set[str]:
     if not paths:
         return set()
     global_spec = _read_spec(_global_ignore_path())
-    info_spec = _read_spec(root / ".git" / "info" / "exclude")
+    info_spec = _read_spec(_info_exclude_path(root))
     dir_specs = _load_dir_specs(root, paths)
 
     ignored: set[str] = set()

@@ -41,7 +41,7 @@ class _WalkState:
     crossed_outside: bool
     in_git: bool
     via_dir_symlink: bool
-    has_includes: bool
+    include_roots: tuple[str, ...]
     common_excludes: tuple[str, ...]
     ignore_mode: str
 
@@ -222,23 +222,37 @@ class ScanContext:
             raise ExecutionError(f"{rel}: {error}") from error
 
 
-def _section_includes(config: Config) -> bool:
-    """Return whether common or any check declares explicit include patterns."""
-    if config.common.includes:
-        return True
-    for name in BUILTIN_CHECKS:
-        if getattr(config, name.replace("-", "_")).includes:
-            return True
-    return any(custom.includes for custom in config.custom_checks.values())
+def _include_roots(config: Config) -> tuple[str, ...]:
+    """Collect literal path prefixes of all include patterns across layers."""
+    patterns: list[str] = []
+    configs = [cfg for _base, cfg in config.layers] if config.layers else [config]
+    for cfg in configs:
+        for inc, _exc in cfg.rule_delta.values():
+            patterns.extend(inc)
+        if not cfg.layers and not cfg.rule_delta:
+            patterns.extend(cfg.common.includes)
+            for name in BUILTIN_CHECKS:
+                patterns.extend(getattr(cfg, name.replace("-", "_")).includes)
+            for custom in cfg.custom_checks.values():
+                patterns.extend(custom.includes)
+    roots: list[str] = []
+    for pattern in patterns:
+        cleaned = pattern.lstrip("/")
+        cut = min(
+            (idx for ch in ("*", "?", "[") if (idx := cleaned.find(ch)) != -1),
+            default=len(cleaned),
+        )
+        roots.append(cleaned[:cut].rstrip("/"))
+    return tuple(sorted(set(roots)))
 
 
-def _has_any_includes(config: Config) -> bool:
-    """Return whether any config layer declares explicit include patterns."""
-    if not config.layers:
-        return _section_includes(config)
+def _include_touches_dir(rel: str, roots: tuple[str, ...]) -> bool:
+    """Return whether an include pattern can select inside special directory `rel`."""
+    prefix = f"{rel}/"
     return any(
-        any(inc for inc, _exc in cfg.rule_delta.values())
-        for _base, cfg in config.layers
+        root
+        and (root == rel or root.startswith(prefix) or prefix.startswith(f"{root}/"))
+        for root in roots
     )
 
 
@@ -322,7 +336,7 @@ def _descend_dir(
             return
         if state.ignore_mode != "disabled" and dir_ignored_by_pathspec(state.root, rel):
             return
-    if special and not state.has_includes:
+    if special and not _include_touches_dir(rel, state.include_roots):
         return
     next_state = _WalkState(
         root=state.root,
@@ -330,7 +344,7 @@ def _descend_dir(
         crossed_outside=outside,
         in_git=in_git,
         via_dir_symlink=state.via_dir_symlink or item.is_symlink(),
-        has_includes=state.has_includes,
+        include_roots=state.include_roots,
         common_excludes=state.common_excludes,
         ignore_mode=state.ignore_mode,
     )
@@ -375,7 +389,7 @@ def load_scan_context(
         crossed_outside=False,
         in_git=False,
         via_dir_symlink=False,
-        has_includes=_has_any_includes(config),
+        include_roots=_include_roots(config),
         common_excludes=common_excludes,
         ignore_mode=env.mode,
     )

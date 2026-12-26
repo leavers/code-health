@@ -278,3 +278,85 @@ def test_file_symlink_and_non_ignored_external_symlink_scanned(tmp_path: Path) -
     )
     assert link_only.files_for("readability") == ["link.py"]
     assert link_only.read_text("link.py") == "y = 2\n"
+
+
+def test_external_symlink_not_followed_when_includes_target_other_dirs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "proc" / "1").mkdir(parents=True)
+    outside_root = tmp_path / "fake_root"
+    (outside_root / ".snapshots").mkdir(parents=True)
+    (outside / "proc" / "1" / "cwd").symlink_to(outside_root, target_is_directory=True)
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "main.zig").write_text("const x = 1;\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / ".meerkat").mkdir()
+    (repo / ".meerkat" / "rules").symlink_to(outside, target_is_directory=True)
+
+    real_scandir = os.scandir
+
+    def guarded_scandir(path: os.PathLike[str] | str = "."):
+        if ".snapshots" in Path(path).parts:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    cfg = parse_config({"parameter-sanity": {"includes": ["src/**/*.zig"]}})
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    assert ctx.files_for("parameter-sanity") == ["src/main.zig"]
+
+
+def test_worktree_info_exclude_prunes_external_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "data.txt").write_text("x\n", encoding="utf-8")
+
+    main_repo = tmp_path / "main"
+    main_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=main_repo, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+    worktree = tmp_path / "wt"
+    subprocess.run(
+        ["git", "worktree", "add", str(worktree), "-b", "wt-branch"],
+        cwd=main_repo,
+        check=True,
+        capture_output=True,
+    )
+    (worktree / ".meerkat").mkdir()
+    (worktree / ".meerkat" / "rules").symlink_to(outside, target_is_directory=True)
+    (main_repo / ".git" / "info" / "exclude").write_text(
+        "/.meerkat/\n", encoding="utf-8"
+    )
+
+    real_scandir = os.scandir
+
+    def guarded_scandir(path: os.PathLike[str] | str = "."):
+        if Path(path) == outside:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    ctx = load_scan_context(
+        worktree, parse_config({}), detect_git_environment(worktree, no_gitignore=False)
+    )
+    assert ".meerkat/rules/data.txt" not in ctx.files_for("readability")
