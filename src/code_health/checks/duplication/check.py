@@ -145,29 +145,34 @@ def _group_blocker(
 
 def invoke(context: ScanContext) -> CheckResult:
     """Check duplicated normalized blocks across the selected tree."""
-    limit = context.config.duplication.min_lines
-    files = {
-        path: lines
-        for path in context.files_for("duplication")
-        if GROUP.get(language_of(path)) is not None
-        if (lines := _normalized(path, context.read_text(path))) is not None
-    }
-    covered: list[Occurrence] = []
-    groups = sorted(
-        _groups(files, limit),
-        key=lambda item: (
-            -item[0],
-            [
-                (occurrence.path, occurrence.start, occurrence.end)
-                for occurrence in item[1]
-            ],
-        ),
-    )
+    by_limit: dict[int, dict[str, list[tuple[int, str]]]] = {}
+    for path in context.files_for("duplication"):
+        if GROUP.get(language_of(path)) is None:
+            continue
+        lines = _normalized(path, context.read_text(path))
+        if lines is None:
+            continue
+        limit = context.section_for("duplication", path).min_lines
+        by_limit.setdefault(limit, {})[path] = lines
+
     blockers: list[Blocker] = []
-    for lines, occurrences in groups:
-        blocker = _group_blocker(lines, occurrences, covered, limit)
-        if blocker is not None:
-            blockers.append(blocker)
+    for limit in sorted(by_limit):
+        files = by_limit[limit]
+        groups = sorted(
+            _groups(files, limit),
+            key=lambda item: (
+                -item[0],
+                [
+                    (occurrence.path, occurrence.start, occurrence.end)
+                    for occurrence in item[1]
+                ],
+            ),
+        )
+        covered: list[Occurrence] = []
+        for lines, occurrences in groups:
+            blocker = _group_blocker(lines, occurrences, covered, limit)
+            if blocker is not None:
+                blockers.append(blocker)
     return CheckResult(blockers=blockers)
 
 

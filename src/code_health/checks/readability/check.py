@@ -165,7 +165,6 @@ def _record_coverage(
 
 def invoke(context: ScanContext) -> CheckResult:
     """Check file size, function size, complexity, nesting, parameters, and scopes."""
-    config = context.config
     blockers: list[Blocker] = []
     coverage = Coverage()
     for path in context.files_for("readability"):
@@ -173,6 +172,7 @@ def invoke(context: ScanContext) -> CheckResult:
         if language not in READABILITY_LANGUAGES:
             continue
         content = context.read_text(path)
+        config = context.config_for(path)
         metrics = measure_file(path, content, language)
         parsed = metrics.parse_error is None and (
             metrics.coverage.get("function-size") == "full"

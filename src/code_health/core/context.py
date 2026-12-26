@@ -6,9 +6,12 @@ import errno
 import os
 import stat
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
-from code_health.core.config import BUILTIN_CHECKS, Config
+from pathspec import PathSpec
+
+from code_health.core.config import BUILTIN_CHECKS, CONFIG_FILENAME, Config
 from code_health.core.errors import ExecutionError
 from code_health.paths.git import git_ignored_set
 from code_health.paths.ignore import (
@@ -38,9 +41,90 @@ class _WalkState:
     crossed_outside: bool
     in_git: bool
     via_dir_symlink: bool
-    has_includes: bool
+    include_roots: tuple[str, ...]
     common_excludes: tuple[str, ...]
     ignore_mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LayerRules:
+    """Pre-compiled rules for one config-directory layer and one check."""
+
+    base: str
+    inc: PathSpec | None
+    exc: PathSpec | None
+
+
+def _spec(patterns: list[str]) -> PathSpec | None:
+    """Compile a non-empty pattern list into a PathSpec."""
+    return PathSpec.from_lines("gitignore", patterns) if patterns else None
+
+
+def _rules_for_layer(config: Config, check_name: str) -> tuple[list[str], list[str]]:
+    """Return this layer's own (includes, excludes) for one check."""
+    if config.rule_delta or config.layers:
+        key = (
+            f"custom:{check_name}"
+            if check_name in config.custom_checks
+            else check_name.replace("-", "_")
+        )
+        return config.rule_delta.get(key, ([], []))
+    if check_name in config.custom_checks:
+        custom = config.custom_checks[check_name]
+        return custom.includes, custom.excludes
+    section = getattr(config, check_name.replace("-", "_"))
+    return section.includes, section.excludes
+
+
+def _layer_rules(
+    layers: list[tuple[str, Config]], check_name: str
+) -> tuple[list[_LayerRules], list[_LayerRules]]:
+    """Build per-layer check and common rule specs in root-to-leaf order."""
+    check_layers: list[_LayerRules] = []
+    common_layers: list[_LayerRules] = []
+    for base, cfg in layers:
+        inc, exc = _rules_for_layer(cfg, check_name)
+        check_layers.append(_LayerRules(base, _spec(inc), _spec(exc)))
+        if cfg.rule_delta or cfg.layers:
+            c_inc, c_exc = cfg.rule_delta.get("common", ([], []))
+        else:
+            c_inc, c_exc = cfg.common.includes, cfg.common.excludes
+        common_layers.append(_LayerRules(base, _spec(c_inc), _spec(c_exc)))
+    return check_layers, common_layers
+
+
+def _layer_rel(rel: str, base: str) -> str | None:
+    """Return path relative to a config directory, or None if outside it."""
+    if not base:
+        return rel
+    if rel == base:
+        return "."
+    prefix = base + "/"
+    return rel[len(prefix) :] if rel.startswith(prefix) else None
+
+
+def _match_chain(rel: str, specs: list[tuple[str, PathSpec | None]]) -> bool:
+    """Evaluate a chain of PathSpecs root-to-leaf (`!` unmatches prior match)."""
+    matched = False
+    for base, spec in specs:
+        sub = _layer_rel(rel, base)
+        if sub is None or spec is None:
+            continue
+        hit = spec.check_file(sub).include
+        if hit is True:
+            matched = True
+        elif hit is False:
+            matched = False
+    return matched
+
+
+def _has_non_negated_pattern(layers: list[_LayerRules]) -> bool:
+    """Return whether an includes chain declares any positive pattern."""
+    return any(
+        layer.inc is not None
+        and any(pat.include for pat in layer.inc.patterns if pat.include is not None)
+        for layer in layers
+    )
 
 
 @dataclass(slots=True)
@@ -54,17 +138,43 @@ class ScanContext:
     _git_ignored: frozenset[str]
     _cache: dict[str, list[str]] = field(default_factory=dict)
 
+    @property
+    def _layers(self) -> list[tuple[str, Config]]:
+        """Return configured layers (root-only default when unlayered)."""
+        return self.config.layers or [("", self.config)]
+
+    def config_for(self, rel: str) -> Config:
+        """Return the merged Config whose directory most specifically governs rel."""
+        best_base = ""
+        best_cfg = self.config
+        found = False
+        for base, cfg in self._layers:
+            if _layer_rel(rel, base) is not None and (
+                not found or len(base) > len(best_base)
+            ):
+                best_base, best_cfg, found = base, cfg, True
+        return best_cfg
+
+    def section_for(self, name: str, rel: str) -> Any:
+        """Return a check's settings section for the config governing rel."""
+        return getattr(self.config_for(rel), name.replace("-", "_"))
+
     def files_for(self, check_name: str) -> list[str]:
         """Return sorted logical paths selected for one built-in or custom check."""
         cached = self._cache.get(check_name)
         if cached is not None:
             return list(cached)
 
-        check_rules = _rules_for(self.config, check_name)
-        common_rules = (self.config.common.includes, self.config.common.excludes)
+        check_chain, common_chain = _layer_rules(self._layers, check_name)
+        check_has_inc = _has_non_negated_pattern(check_chain)
+        common_has_inc = _has_non_negated_pattern(common_chain)
+
         selected: list[str] = []
         for entry in self._entries:
-            if not _is_selected(entry, check_rules, common_rules, self._git_ignored):
+            if not self._is_selected(
+                entry,
+                (check_chain, check_has_inc, common_chain, common_has_inc),
+            ):
                 continue
             if entry.is_broken:
                 raise ExecutionError(f"broken symlink selected: {entry.rel}")
@@ -73,6 +183,35 @@ class ScanContext:
         ordered = sorted(dict.fromkeys(selected))
         self._cache[check_name] = ordered
         return list(ordered)
+
+    def _is_selected(self, entry: ScannedEntry, rules: tuple) -> bool:
+        """Evaluate six-tier precedence composed across config layers."""
+        check_chain, check_has_inc, common_chain, common_has_inc = rules
+        rel = entry.rel
+        if _match_chain(rel, [(layer.base, layer.exc) for layer in check_chain]):
+            return False
+        if check_has_inc:
+            return _match_chain(rel, [(layer.base, layer.inc) for layer in check_chain])
+        if _match_chain(rel, [(layer.base, layer.exc) for layer in common_chain]):
+            return False
+        if common_has_inc:
+            return _match_chain(
+                rel, [(layer.base, layer.inc) for layer in common_chain]
+            )
+        name = PurePosixPath(rel).name
+        return (
+            (not entry.is_special)
+            and (rel not in self._git_ignored)
+            and name != CONFIG_FILENAME
+        )
+
+    def unfiltered_paths(self) -> list[str]:
+        """Return non-special file paths without common/check excludes applied."""
+        return sorted(
+            entry.rel
+            for entry in self._entries
+            if not entry.is_special and entry.rel not in self._git_ignored
+        )
 
     def read_text(self, rel: str) -> str:
         """Read UTF-8 text from a selected relative path, raising ExecutionError."""
@@ -83,45 +222,38 @@ class ScanContext:
             raise ExecutionError(f"{rel}: {error}") from error
 
 
-def _rules_for(config: Config, check_name: str) -> tuple[list[str], list[str]]:
-    """Return (includes, excludes) configured for a check."""
-    if check_name in config.custom_checks:
-        custom = config.custom_checks[check_name]
-        return custom.includes, custom.excludes
-    section = getattr(config, check_name.replace("-", "_"))
-    return section.includes, section.excludes
+def _include_roots(config: Config) -> tuple[str, ...]:
+    """Collect literal path prefixes of all include patterns across layers."""
+    patterns: list[str] = []
+    configs = [cfg for _base, cfg in config.layers] if config.layers else [config]
+    for cfg in configs:
+        for inc, _exc in cfg.rule_delta.values():
+            patterns.extend(inc)
+        if not cfg.layers and not cfg.rule_delta:
+            patterns.extend(cfg.common.includes)
+            for name in BUILTIN_CHECKS:
+                patterns.extend(getattr(cfg, name.replace("-", "_")).includes)
+            for custom in cfg.custom_checks.values():
+                patterns.extend(custom.includes)
+    roots: list[str] = []
+    for pattern in patterns:
+        cleaned = pattern.lstrip("/")
+        cut = min(
+            (idx for ch in ("*", "?", "[") if (idx := cleaned.find(ch)) != -1),
+            default=len(cleaned),
+        )
+        roots.append(cleaned[:cut].rstrip("/"))
+    return tuple(sorted(set(roots)))
 
 
-def _has_any_includes(config: Config) -> bool:
-    """Return whether common or any check declares explicit include patterns."""
-    if config.common.includes:
-        return True
-    for name in BUILTIN_CHECKS:
-        if getattr(config, name.replace("-", "_")).includes:
-            return True
-    return any(custom.includes for custom in config.custom_checks.values())
-
-
-def _is_selected(
-    entry: ScannedEntry,
-    check_rules: tuple[list[str], list[str]],
-    common_rules: tuple[list[str], list[str]],
-    git_ignored: frozenset[str],
-) -> bool:
-    """Evaluate the six-tier filter precedence for one candidate entry."""
-    check_inc, check_exc = check_rules
-    common_inc, common_exc = common_rules
-    if check_exc and matches_patterns(entry.rel, check_exc):
-        return False
-    if check_inc:
-        return matches_patterns(entry.rel, check_inc)
-    if common_exc and matches_patterns(entry.rel, common_exc):
-        return False
-    if common_inc:
-        return matches_patterns(entry.rel, common_inc)
-    if entry.is_special:
-        return False
-    return entry.rel not in git_ignored
+def _include_touches_dir(rel: str, roots: tuple[str, ...]) -> bool:
+    """Return whether an include pattern can select inside special directory `rel`."""
+    prefix = f"{rel}/"
+    return any(
+        root
+        and (root == rel or root.startswith(prefix) or prefix.startswith(f"{root}/"))
+        for root in roots
+    )
 
 
 def _stat_entry(entry: os.DirEntry[str]) -> tuple[os.stat_result | None, bool]:
@@ -204,7 +336,7 @@ def _descend_dir(
             return
         if state.ignore_mode != "disabled" and dir_ignored_by_pathspec(state.root, rel):
             return
-    if special and not state.has_includes:
+    if special and not _include_touches_dir(rel, state.include_roots):
         return
     next_state = _WalkState(
         root=state.root,
@@ -212,7 +344,7 @@ def _descend_dir(
         crossed_outside=outside,
         in_git=in_git,
         via_dir_symlink=state.via_dir_symlink or item.is_symlink(),
-        has_includes=state.has_includes,
+        include_roots=state.include_roots,
         common_excludes=state.common_excludes,
         ignore_mode=state.ignore_mode,
     )
@@ -246,14 +378,19 @@ def load_scan_context(
     except OSError as error:
         raise ExecutionError(f"{root}: {error}") from error
 
+    layers = config.layers or [("", config)]
+    common_excludes = tuple(
+        pattern for base, cfg in layers if not base for pattern in cfg.common.excludes
+    ) or tuple(config.common.excludes)
+
     state = _WalkState(
         root=root,
         ancestors=frozenset({(root_stat.st_dev, root_stat.st_ino)}),
         crossed_outside=False,
         in_git=False,
         via_dir_symlink=False,
-        has_includes=_has_any_includes(config),
-        common_excludes=tuple(config.common.excludes),
+        include_roots=_include_roots(config),
+        common_excludes=common_excludes,
         ignore_mode=env.mode,
     )
     entries: list[ScannedEntry] = []

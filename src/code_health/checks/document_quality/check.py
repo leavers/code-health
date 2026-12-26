@@ -136,11 +136,11 @@ def _readme_blockers(path: str, content: str, max_units: int) -> list[Blocker]:
 
 def invoke(context: ScanContext) -> CheckResult:
     """Check Markdown links and README length across selected documents."""
-    limit = context.config.document_quality.max_readme_units
     blockers: list[Blocker] = []
     for path in context.files_for("document-quality"):
         if not path.endswith(".md"):
             continue
+        limit = context.section_for("document-quality", path).max_readme_units
         content = context.read_text(path)
         for line, href in broken_links(path, content, context.repo):
             blockers.append(

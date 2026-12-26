@@ -80,7 +80,9 @@ def _format_location(blocker: Blocker) -> str:
 def _is_visible(result: CheckResult) -> bool:
     """Return whether a check has blockers, errors, or incomplete coverage."""
     missing = result.coverage is not None and bool(result.coverage.missing)
-    return bool(result.blockers or result.errors or result.incomplete or missing)
+    return bool(
+        result.blockers or result.errors or result.notes or result.incomplete or missing
+    )
 
 
 def render_human(report: Report) -> str:

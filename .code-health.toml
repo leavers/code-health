@@ -1,0 +1,5 @@
+[comment-coverage]
+excludes = ["tests/**"]
+
+[directory-structure]
+singleton-excludes = [".github/workflows/", "docs/", "examples/"]

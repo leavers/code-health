@@ -7,12 +7,15 @@ import math
 import re
 import tomllib
 from dataclasses import dataclass, field, fields, is_dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from code_health.core.errors import ConfigError
 from code_health.core.models import CustomCheck
+
+CONFIG_FILENAME = ".code-health.toml"
+LEGACY_CONFIG_FILENAME = "code-health.toml"
 
 BUILTIN_CHECKS: tuple[str, ...] = (
     "readability",
@@ -66,17 +69,10 @@ class DirectoryStructureLimits:
     includes: list[str] = field(default_factory=list)
     excludes: list[str] = field(default_factory=list)
     max_code_files: int = 6
-    ignored_files: list[str] = field(
-        default_factory=lambda: [
-            "README.md",
-            "AGENTS.md",
-            ".gitignore",
-            "pyproject.toml",
-            "package.json",
-            "uv.lock",
-            "build.zig",
-        ]
-    )
+    included_files: list[str] = field(default_factory=list)
+    ignored_files: list[str] = field(default_factory=list)
+    count_excludes: list[str] = field(default_factory=list)
+    singleton_excludes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -186,6 +182,11 @@ class Config:
     gtk_rules: GtkRulesLimits = field(default_factory=GtkRulesLimits)
     common: CommonOptions = field(default_factory=CommonOptions)
     custom_checks: dict[str, CustomCheck] = field(default_factory=dict)
+    # Ordered per-directory config snapshots: (rel_dir_of_config, parsed Config).
+    # Each Config holds merged options as seen from that config's directory;
+    # pattern entries are kept in their original (unrebased) coordinate system.
+    layers: list[tuple[str, Config]] = field(default_factory=list)
+    rule_delta: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
 
 
 def _normalize_keys(value: Any) -> Any:
@@ -256,6 +257,15 @@ def _validate_config(config: Config) -> None:
         raise ConfigError("gtk-rules.refactor must be a non-empty string")
     _validate_patterns(gtk.lint_rules, "gtk-rules.lint_rules")
     _validate_patterns(gtk.ignore_rules, "gtk-rules.ignore_rules")
+
+    ds = config.directory_structure
+    for name in (
+        "included_files",
+        "ignored_files",
+        "count_excludes",
+        "singleton_excludes",
+    ):
+        _validate_patterns(getattr(ds, name), f"directory-structure.{name}")
 
 
 def _coerce(value: Any, expected: Any, path: str) -> Any:
@@ -421,14 +431,160 @@ def parse_config(data: dict[str, Any]) -> Config:
     return config
 
 
-def load_config(directory: Path) -> Config:
-    """Load code-health.toml from the target directory, or defaults."""
-    path = directory / "code-health.toml"
-    if not path.exists():
-        return Config()
+def _read_toml_file(path: Path) -> dict[str, Any]:
+    """Read one TOML file and wrap parse/IO failures in ConfigError."""
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise ConfigError(f"{path}: {error}") from error
-    return parse_config(data)
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: configuration root must be a table")
+    return data
+
+
+# Pattern-list fields merged by concatenation (later / deeper patterns win,
+# and gitignore `!` negations can re-include earlier entries). Non-pattern lists
+# and scalars are overridden by child configs.
+_PATTERN_LIST_FIELDS: frozenset[str] = frozenset(
+    {
+        "includes",
+        "excludes",
+        "ignore_cycles",
+        "forbid",
+        "lint_rules",
+        "ignore_rules",
+        "included_files",
+        "ignored_files",
+        "count_excludes",
+        "singleton_excludes",
+    }
+)
+
+
+def _is_pattern_field(key: str, value: Any) -> bool:
+    """Return whether a normalized TOML key holds gitignore-style patterns."""
+    return key in _PATTERN_LIST_FIELDS and isinstance(value, list)
+
+
+def _is_section_name(key: str) -> bool:
+    """Return whether a key is a built-in section name."""
+    return key in {name.replace("-", "_") for name in BUILTIN_CHECKS}
+
+
+def _merge_section(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+    """Merge one section mapping (pattern lists concatenate; scalars override)."""
+    merged = dict(parent)
+    for key, value in child.items():
+        if _is_pattern_field(key, value):
+            prior = merged.get(key)
+            merged[key] = [*(prior if isinstance(prior, list) else []), *value]
+        else:
+            merged[key] = value
+    return merged
+
+
+def _merge_layer(
+    parent: dict[str, Any], child: dict[str, Any], is_root: bool
+) -> dict[str, Any]:
+    """Merge normalized raw tables (except custom-checks names) across layers."""
+    merged = dict(parent)
+    for key, value in child.items():
+        if key in ("custom-checks", "custom_checks"):
+            if not is_root:
+                raise ConfigError(
+                    f"{key} is only allowed in the root {CONFIG_FILENAME}"
+                )
+            merged["custom-checks"] = value
+        elif (key == "common" or _is_section_name(key)) and isinstance(value, dict):
+            prior = merged.get(key)
+            merged[key] = _merge_section(
+                prior if isinstance(prior, dict) else {}, value
+            )
+        else:
+            merged[key] = value
+    return merged
+
+
+def _collect_config_files(repo: Path) -> list[tuple[str, Path]]:
+    """Find .code-health.toml files and reject legacy code-health.toml names."""
+    found: list[tuple[str, Path]] = []
+    for path in sorted(repo.rglob(CONFIG_FILENAME)):
+        if not path.is_file() or ".git" in path.relative_to(repo).parts:
+            continue
+        rel_dir = path.parent.relative_to(repo).as_posix()
+        found.append(("" if rel_dir == "." else rel_dir, path))
+
+    for legacy in sorted(repo.rglob(LEGACY_CONFIG_FILENAME)):
+        if not legacy.is_file() or ".git" in legacy.relative_to(repo).parts:
+            continue
+        rel = legacy.relative_to(repo).as_posix()
+        rel_dir = PurePosixPath(rel).parent.as_posix()
+        prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        raise ConfigError(
+            f"{rel} is no longer supported; rename it to {prefix}{CONFIG_FILENAME}"
+        )
+
+    found.sort(key=lambda item: (item[0].count("/"), item[0]))
+    return found
+
+
+def _raw_rules(raw: dict[str, Any]) -> dict[str, tuple[list[str], list[str]]]:
+    """Extract this layer's own (includes, excludes) per section before merging."""
+    delta: dict[str, tuple[list[str], list[str]]] = {}
+    for section_key, section_val in raw.items():
+        if not isinstance(section_val, dict):
+            continue
+        if section_key == "common" or _is_section_name(section_key):
+            norm_key = section_key.replace("-", "_")
+            inc = section_val.get("includes", [])
+            exc = section_val.get("excludes", [])
+            delta[norm_key] = (list(inc), list(exc))
+    if isinstance(raw.get("custom-checks"), dict):
+        for name, table in raw["custom-checks"].items():
+            if isinstance(table, dict):
+                delta[f"custom:{name}"] = (
+                    list(table.get("includes", [])),
+                    list(table.get("excludes", [])),
+                )
+    return delta
+
+
+def _normalize_layer_raw(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize section/field keys while keeping custom check names verbatim."""
+    custom = {k: raw.pop(k) for k in ("custom-checks", "custom_checks") if k in raw}
+    normalized = _normalize_keys(raw)
+    if "custom-checks" in custom:
+        normalized["custom-checks"] = custom["custom-checks"]
+    elif "custom_checks" in custom:
+        normalized["custom-checks"] = custom["custom_checks"]
+    return normalized
+
+
+def load_config(directory: Path) -> Config:
+    """Load root and nested .code-health.toml files into a layered Config.
+
+    Returns the merged root-and-nested configuration (used by preflight and
+    `code-health list`) with `layers` populated for per-directory resolution.
+    """
+    root = directory.resolve()
+    files = _collect_config_files(root)
+    merged_raw: dict[str, Any] = {}
+    layers: list[tuple[str, Config]] = []
+
+    root_cfg = parse_config({})
+    root_cfg.rule_delta = {}
+    layers.append(("", root_cfg))
+
+    for rel_dir, path in files:
+        raw = _normalize_layer_raw(_read_toml_file(path))
+        if rel_dir == "":
+            layers.pop(0)
+        merged_raw = _merge_layer(merged_raw, raw, is_root=(rel_dir == ""))
+        layer_cfg = parse_config(merged_raw)
+        layer_cfg.rule_delta = _raw_rules(raw)
+        layers.append((rel_dir, layer_cfg))
+
+    config = layers[-1][1] if layers[-1][0] == "" else parse_config(merged_raw)
+    config.layers = layers
+    return config

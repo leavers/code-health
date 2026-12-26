@@ -44,13 +44,15 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 ├── AGENTS.md
 ├── LICENSE
 ├── README.md
-├── code-health.toml      # repository self-check configuration
+├── .code-health.toml     # repository self-check configuration (nested .code-health.toml supported)
 ├── justfile              # task runner entry point
 ├── pyproject.toml        # package, ruff, ty, pytest, and tombi configuration
 └── uv.lock
 ```
 
 ## Constraints
+
+- Configuration file is `.code-health.toml` (legacy `code-health.toml` is rejected with exit 2); nested `.code-health.toml` files apply to their subtree. `[custom-checks]` is root-only.
 
 - Python version is pinned to `>=3.15, <3.16` (see `.python-version` and `pyproject.toml`).
 - Keep `tree-sitter-language-pack==1.25.2` pinned unless grammar compatibility (including PEP 758 Python syntax) is re-verified.
