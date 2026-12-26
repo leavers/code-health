@@ -6,12 +6,12 @@ import errno
 import os
 import stat
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pathspec import PathSpec
 
-from code_health.core.config import BUILTIN_CHECKS, Config
+from code_health.core.config import BUILTIN_CHECKS, CONFIG_FILENAME, Config
 from code_health.core.errors import ExecutionError
 from code_health.paths.git import git_ignored_set
 from code_health.paths.ignore import (
@@ -97,6 +97,8 @@ def _layer_rel(rel: str, base: str) -> str | None:
     """Return path relative to a config directory, or None if outside it."""
     if not base:
         return rel
+    if rel == base:
+        return "."
     prefix = base + "/"
     return rel[len(prefix) :] if rel.startswith(prefix) else None
 
@@ -196,7 +198,12 @@ class ScanContext:
             return _match_chain(
                 rel, [(layer.base, layer.inc) for layer in common_chain]
             )
-        return (not entry.is_special) and (rel not in self._git_ignored)
+        name = PurePosixPath(rel).name
+        return (
+            (not entry.is_special)
+            and (rel not in self._git_ignored)
+            and name != CONFIG_FILENAME
+        )
 
     def unfiltered_paths(self) -> list[str]:
         """Return non-special file paths without common/check excludes applied."""

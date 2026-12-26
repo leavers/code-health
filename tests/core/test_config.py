@@ -214,3 +214,21 @@ def test_nested_common_excludes_relative_to_layer(tmp_path: Path) -> None:
     assert "local_only.py" in files
     assert "sub/local_only.py" not in files
     assert "sub/keep.py" in files
+
+
+def test_nested_config_governs_own_directory_not_config_file(
+    tmp_path: Path,
+) -> None:
+    from code_health.checks.directory_structure import invoke as directory_structure
+    from code_health.core.context import load_scan_context
+
+    (tmp_path / "ui").mkdir()
+    for name in ("a.blp", "b.blp", "c.css"):
+        (tmp_path / "ui" / name).write_text("x\n", encoding="utf-8")
+    (tmp_path / "ui" / ".code-health.toml").write_text(
+        "[directory-structure]\nmax-code-files = 3\n", encoding="utf-8"
+    )
+    ctx = load_scan_context(tmp_path, load_config(tmp_path))
+    assert ctx.section_for("directory-structure", "ui").max_code_files == 3
+    result = directory_structure(ctx)
+    assert result.blockers == []
