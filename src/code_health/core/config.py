@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import posixpath
 import re
 import tomllib
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -86,6 +87,29 @@ class DocumentQualityLimits:
 
 
 @dataclass(slots=True)
+class PackageCycleLimits:
+    """Per-language package cross-reference settings."""
+
+    package_cycles: bool = False
+    allow_cycles: list[list[str]] = field(default_factory=list)
+    ignore_cycles: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ZigPackageCycleLimits(PackageCycleLimits):
+    """Zig package cycle settings."""
+
+    include_zig_tests: bool = False
+
+
+@dataclass(slots=True)
+class TypeScriptPackageCycleLimits(PackageCycleLimits):
+    """TypeScript package cycle settings."""
+
+    tsconfig: str = "tsconfig.json"
+
+
+@dataclass(slots=True)
 class DependencyDirectionLimits:
     """Dependency graph configuration."""
 
@@ -93,6 +117,11 @@ class DependencyDirectionLimits:
     includes: list[str] = field(default_factory=list)
     excludes: list[str] = field(default_factory=list)
     ignore_cycles: list[str] = field(default_factory=list)
+    python: PackageCycleLimits = field(default_factory=PackageCycleLimits)
+    zig: ZigPackageCycleLimits = field(default_factory=ZigPackageCycleLimits)
+    typescript: TypeScriptPackageCycleLimits = field(
+        default_factory=TypeScriptPackageCycleLimits
+    )
 
 
 @dataclass(slots=True)
@@ -216,6 +245,24 @@ def _validate_patterns(patterns: list[str], path: str) -> None:
         raise ConfigError(f"{path} entries must be non-empty")
 
 
+def _validate_allow_cycles(entries: list[list[str]], path: str) -> None:
+    """Validate allow-cycles entries (length >= 2, non-empty, no duplicates)."""
+    for index, entry in enumerate(entries):
+        if len(entry) < 2:
+            raise ConfigError(f"{path} entries must contain at least 2 packages")
+        seen: set[str] = set()
+        for pkg in entry:
+            stripped = pkg.strip()
+            if not stripped:
+                raise ConfigError(f"{path}[{index}] entries must be non-empty strings")
+            normalized = posixpath.normpath(stripped)
+            if normalized in seen:
+                raise ConfigError(
+                    f"{path}[{index}] contains duplicate package {normalized!r}"
+                )
+            seen.add(normalized)
+
+
 def _validate_config(config: Config) -> None:
     """Validate cross-field and range constraints not covered by types."""
     readability = config.readability
@@ -266,6 +313,15 @@ def _validate_config(config: Config) -> None:
         "singleton_excludes",
     ):
         _validate_patterns(getattr(ds, name), f"directory-structure.{name}")
+
+    dd = config.dependency_direction
+    for lang in _DEP_LANG_SECTIONS:
+        _validate_allow_cycles(
+            getattr(dd, lang).allow_cycles,
+            f"dependency-direction.{lang}.allow-cycles",
+        )
+    if not dd.typescript.tsconfig.strip():
+        raise ConfigError("dependency-direction.typescript.tsconfig must be non-empty")
 
 
 def _coerce(value: Any, expected: Any, path: str) -> Any:
@@ -462,6 +518,9 @@ _PATTERN_LIST_FIELDS: frozenset[str] = frozenset(
 )
 
 
+_DEP_LANG_SECTIONS: frozenset[str] = frozenset({"python", "zig", "typescript"})
+
+
 def _is_pattern_field(key: str, value: Any) -> bool:
     """Return whether a normalized TOML key holds gitignore-style patterns."""
     return key in _PATTERN_LIST_FIELDS and isinstance(value, list)
@@ -472,15 +531,42 @@ def _is_section_name(key: str) -> bool:
     return key in {name.replace("-", "_") for name in BUILTIN_CHECKS}
 
 
-def _merge_section(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+def _merge_allow_cycles(parent: list[Any], child: list[Any]) -> list[Any]:
+    """Merge allow-cycles lists by unordered-set union preserving order."""
+    merged: list[Any] = []
+    seen: set[tuple[str, ...]] = set()
+    for entry in (*parent, *child):
+        if not isinstance(entry, list) or not all(isinstance(p, str) for p in entry):
+            merged.append(entry)
+            continue
+        key = tuple(sorted(set(entry)))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(list(key))
+    return merged
+
+
+def _merge_section_entry(prior: Any, key: str, value: Any, *, mode: str) -> Any:
+    """Merge one key/value inside a section mapping according to mode."""
+    if mode == "dep" and key in _DEP_LANG_SECTIONS and isinstance(value, dict):
+        return _merge_section(
+            prior if isinstance(prior, dict) else {}, value, mode="dep_lang"
+        )
+    if mode == "dep_lang" and key == "allow_cycles" and isinstance(value, list):
+        return _merge_allow_cycles(prior if isinstance(prior, list) else [], value)
+    if _is_pattern_field(key, value):
+        return [*(prior if isinstance(prior, list) else []), *value]
+    return value
+
+
+def _merge_section(
+    parent: dict[str, Any], child: dict[str, Any], *, mode: str = ""
+) -> dict[str, Any]:
     """Merge one section mapping (pattern lists concatenate; scalars override)."""
     merged = dict(parent)
     for key, value in child.items():
-        if _is_pattern_field(key, value):
-            prior = merged.get(key)
-            merged[key] = [*(prior if isinstance(prior, list) else []), *value]
-        else:
-            merged[key] = value
+        merged[key] = _merge_section_entry(merged.get(key), key, value, mode=mode)
     return merged
 
 
@@ -498,8 +584,9 @@ def _merge_layer(
             merged["custom-checks"] = value
         elif (key == "common" or _is_section_name(key)) and isinstance(value, dict):
             prior = merged.get(key)
+            mode = "dep" if key == "dependency_direction" else ""
             merged[key] = _merge_section(
-                prior if isinstance(prior, dict) else {}, value
+                prior if isinstance(prior, dict) else {}, value, mode=mode
             )
         else:
             merged[key] = value
@@ -561,6 +648,71 @@ def _normalize_layer_raw(raw: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _resolve_dep_path(raw_path: str, rel_dir: str, label: str) -> str:
+    """Resolve a relative package or tsconfig path against its config directory."""
+    stripped = raw_path.strip()
+    if not stripped:
+        raise ConfigError(f"{label} must be non-empty")
+    resolved = (
+        posixpath.normpath(stripped)
+        if rel_dir == ""
+        else posixpath.normpath(posixpath.join(rel_dir, stripped))
+    )
+    if resolved == ".." or resolved.startswith("../"):
+        raise ConfigError(f"{label} path {raw_path!r} escapes repository root")
+    return resolved
+
+
+def _resolve_allow_cycles(entries: list[Any], rel_dir: str, label: str) -> list[Any]:
+    """Validate and resolve one layer's allow-cycles entries to repo-relative form."""
+    resolved: list[Any] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, list):
+            resolved.append(entry)
+            continue
+        if len(entry) < 2:
+            raise ConfigError(f"{label} entries must contain at least 2 packages")
+        seen: set[str] = set()
+        for pkg in entry:
+            if not isinstance(pkg, str):
+                raise ConfigError(f"{label}[{index}] entries must be strings")
+            norm = _resolve_dep_path(pkg, rel_dir, f"{label}[{index}]")
+            if norm in seen:
+                raise ConfigError(
+                    f"{label}[{index}] contains duplicate package {norm!r}"
+                )
+            seen.add(norm)
+        resolved.append(sorted(seen))
+    return resolved
+
+
+def _resolve_layer_dep_paths(raw: dict[str, Any], rel_dir: str) -> None:
+    """Rebase explicit dependency-direction package/tsconfig paths in one layer."""
+    dep = raw.get("dependency_direction")
+    if not isinstance(dep, dict):
+        return
+    for lang in _DEP_LANG_SECTIONS:
+        table = dep.get(lang)
+        if not isinstance(table, dict):
+            continue
+        if "allow_cycles" in table and isinstance(table["allow_cycles"], list):
+            table["allow_cycles"] = _resolve_allow_cycles(
+                table["allow_cycles"],
+                rel_dir,
+                f"dependency-direction.{lang}.allow-cycles",
+            )
+        if (
+            lang == "typescript"
+            and "tsconfig" in table
+            and isinstance(table["tsconfig"], str)
+        ):
+            table["tsconfig"] = _resolve_dep_path(
+                table["tsconfig"],
+                rel_dir,
+                "dependency-direction.typescript.tsconfig",
+            )
+
+
 def load_config(directory: Path) -> Config:
     """Load root and nested .code-health.toml files into a layered Config.
 
@@ -578,6 +730,7 @@ def load_config(directory: Path) -> Config:
 
     for rel_dir, path in files:
         raw = _normalize_layer_raw(_read_toml_file(path))
+        _resolve_layer_dep_paths(raw, rel_dir)
         if rel_dir == "":
             layers.pop(0)
         merged_raw = _merge_layer(merged_raw, raw, is_root=(rel_dir == ""))

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from code_health.analysis.metrics import language_of
 from code_health.core.context import ScanContext
 from code_health.core.models import Blocker, CheckResult
+
+from . import python as python_mod
+from . import typescript as typescript_mod
+from . import zig as zig_mod
 
 TS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\(\s*)["']([^"']+)["']""")
 PY_FROM = re.compile(r"^\s*from\s+(\.*)([\w.]*)\s+import\s+", re.M)
@@ -214,8 +219,50 @@ def _cycle_text(component: list[str]) -> str:
     return " -> ".join([*component, component[0]])
 
 
+def _python_init_dirs(repo: Path) -> set[str]:
+    """Collect repo-relative directories physically containing __init__.py."""
+    dirs: set[str] = set()
+    for init_file in repo.rglob("__init__.py"):
+        if not init_file.is_file():
+            continue
+        if ".git" in init_file.relative_to(repo).parts:
+            continue
+        parent = init_file.parent.relative_to(repo).as_posix()
+        dirs.add("" if parent == "." else parent)
+    return dirs
+
+
+def _package_blockers(context: ScanContext, paths: list[str]) -> list[Blocker]:
+    """Run enabled per-language package cross-reference checks."""
+    cfg = context.config.dependency_direction
+    blockers: list[Blocker] = []
+    if cfg.python.package_cycles:
+        py_files = [path for path in paths if language_of(path) == "python"]
+        init_dirs = _python_init_dirs(context.repo)
+        blockers.extend(
+            python_mod.find_package_cycles(
+                py_files, context.read_text, init_dirs, cfg.python
+            )
+        )
+    if cfg.zig.package_cycles:
+        zig_files = [path for path in paths if language_of(path) == "zig"]
+        blockers.extend(
+            zig_mod.find_package_cycles(
+                zig_files, context.read_text, context.repo, cfg.zig
+            )
+        )
+    if cfg.typescript.package_cycles:
+        ts_files = [path for path in paths if language_of(path) in {"ts", "tsx", "js"}]
+        blockers.extend(
+            typescript_mod.find_package_cycles(
+                ts_files, context.read_text, context.repo, cfg.typescript
+            )
+        )
+    return blockers
+
+
 def invoke(context: ScanContext) -> CheckResult:
-    """Report all import cycles not explicitly ignored in configuration."""
+    """Report file-level and enabled package-level import cycles."""
     paths = [
         path
         for path in context.files_for("dependency-direction")
@@ -236,6 +283,7 @@ def invoke(context: ScanContext) -> CheckResult:
                 path=component[0],
             )
         )
+    blockers.extend(_package_blockers(context, paths))
     return CheckResult(blockers=blockers)
 
 

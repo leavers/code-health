@@ -16,7 +16,9 @@ CHECK_DESCRIPTIONS: dict[str, str] = {
     "duplication": "repeated blocks across source files",
     "directory-structure": "file counts and singleton directories",
     "document-quality": "README length and broken Markdown links",
-    "dependency-direction": "cycles across modules",
+    "dependency-direction": (
+        "file import cycles and optional per-language package cross-reference cycles"
+    ),
     "gtk-rules": "GTK/GObject and Blueprint widget rules",
 }
 

@@ -232,3 +232,158 @@ def test_nested_config_governs_own_directory_not_config_file(
     assert ctx.section_for("directory-structure", "ui").max_code_files == 3
     result = directory_structure(ctx)
     assert result.blockers == []
+
+
+def test_dependency_direction_package_cycle_defaults_and_parsing() -> None:
+    defaults = parse_config({})
+    for lang in ("python", "zig", "typescript"):
+        sub = getattr(defaults.dependency_direction, lang)
+        assert sub.package_cycles is False
+        assert sub.allow_cycles == []
+        assert sub.ignore_cycles == []
+    assert defaults.dependency_direction.zig.include_zig_tests is False
+    assert defaults.dependency_direction.typescript.tsconfig == "tsconfig.json"
+
+    parsed = parse_config(
+        {
+            "dependency-direction": {
+                "python": {
+                    "package-cycles": True,
+                    "allow-cycles": [["src/a", "src/b"]],
+                    "ignore-cycles": ["legacy"],
+                }
+            }
+        }
+    )
+    py = parsed.dependency_direction.python
+    assert py.package_cycles is True
+    assert py.allow_cycles == [["src/a", "src/b"]]
+    assert py.ignore_cycles == ["legacy"]
+
+
+@pytest.mark.parametrize(
+    "bad_allow",
+    [
+        [["only-one"]],
+        [["a", "a"]],
+        [["./a", "a"]],
+        [[]],
+        [["a", "  "]],
+    ],
+)
+def test_invalid_allow_cycles_rejected_by_parse_and_cli(
+    tmp_path: Path, bad_allow: list[list[str]]
+) -> None:
+    from code_health.cli import main
+
+    with pytest.raises(ConfigError):
+        parse_config({"dependency-direction": {"python": {"allow-cycles": bad_allow}}})
+
+    formatted = ", ".join(
+        "[" + ", ".join(f'"{item}"' for item in entry) + "]" for entry in bad_allow
+    )
+    (tmp_path / ".code-health.toml").write_text(
+        f"[dependency-direction.python]\nallow-cycles = [{formatted}]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_config(tmp_path)
+    assert main(["check", str(tmp_path)]) == 2
+
+
+def test_nested_allow_cycles_duplicate_and_root_escape_rejected(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[dependency-direction.python]\nallow-cycles = [["a", "b", "a"]]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="duplicate"):
+        load_config(tmp_path)
+
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[dependency-direction.python]\nallow-cycles = [["../../out", "a"]]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="escapes"):
+        load_config(tmp_path)
+
+
+def test_nested_dependency_direction_merges_and_rebases_allow_cycles(
+    tmp_path: Path,
+) -> None:
+    from code_health.core.context import load_scan_context
+
+    (tmp_path / ".code-health.toml").write_text(
+        "[dependency-direction.python]\n"
+        "package-cycles = true\n"
+        'allow-cycles = [["src/a", "src/b"]]\n'
+        'ignore-cycles = ["root-pat"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / ".code-health.toml").write_text(
+        "[dependency-direction.python]\n"
+        'allow-cycles = [["c", "d"], ["b", "a"]]\n'
+        'ignore-cycles = ["sub-pat"]\n',
+        encoding="utf-8",
+    )
+
+    config = load_config(tmp_path)
+    py = config.dependency_direction.python
+    assert py.package_cycles is True
+    assert py.allow_cycles == [["src/a", "src/b"], ["src/c", "src/d"]]
+    assert py.ignore_cycles == ["root-pat", "sub-pat"]
+    assert all(
+        not pkg.startswith("src/src/") for entry in py.allow_cycles for pkg in entry
+    )
+
+    ctx = load_scan_context(tmp_path, config)
+    root_py = ctx.config_for("top.py").dependency_direction.python
+    sub_py = ctx.config_for("src/c/mod.py").dependency_direction.python
+    assert root_py.allow_cycles == [["src/a", "src/b"]]
+    assert sub_py.allow_cycles == [["src/a", "src/b"], ["src/c", "src/d"]]
+
+
+def test_nested_package_cycles_false_preserves_parent_allow_cycles(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".code-health.toml").write_text(
+        "[dependency-direction.python]\n"
+        "package-cycles = true\n"
+        'allow-cycles = [["src/a", "src/b"]]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / ".code-health.toml").write_text(
+        "[dependency-direction.python]\npackage-cycles = false\n",
+        encoding="utf-8",
+    )
+
+    py = load_config(tmp_path).dependency_direction.python
+    assert py.package_cycles is False
+    assert py.allow_cycles == [["src/a", "src/b"]]
+
+
+def test_zig_and_typescript_package_cycle_options_and_tsconfig_rebase(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".code-health.toml").write_text(
+        "[dependency-direction.zig]\npackage-cycles = true\ninclude-zig-tests = true\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[dependency-direction.typescript]\n"
+        "package-cycles = true\n"
+        'tsconfig = "configs/tsconfig.json"\n',
+        encoding="utf-8",
+    )
+
+    dd = load_config(tmp_path).dependency_direction
+    assert dd.zig.package_cycles is True
+    assert dd.zig.include_zig_tests is True
+    assert dd.typescript.package_cycles is True
+    assert dd.typescript.tsconfig == "sub/configs/tsconfig.json"
+
+    with pytest.raises(ConfigError, match="tsconfig"):
+        parse_config({"dependency-direction": {"typescript": {"tsconfig": "  "}}})

@@ -2,4 +2,49 @@
 excludes = ["tests/**"]
 
 [directory-structure]
-singleton-excludes = [".github/workflows/", "docs/", "examples/"]
+# Test globs / conftest.py / __init__.py are test harness, not modules.
+ignored-files = [
+  "**/test_*.py",
+  "**/conftest.py",
+  "**/__init__.py",
+]
+singleton-excludes = [
+  ".github/workflows/",
+  "docs/",
+  "examples/",
+  "src/code_health/checks/comment_coverage/",
+  "src/code_health/checks/directory_structure/",
+  "src/code_health/checks/document_quality/",
+  "src/code_health/checks/duplication/",
+  "src/code_health/checks/parameter_sanity/",
+  "src/code_health/checks/readability/",
+  "tests/",
+]
+
+[dependency-direction.python]
+package-cycles = true
+# Initial legacy mutual package references (ratchet: no new package cycles).
+allow-cycles = [
+  ["src/code_health", "src/code_health/core"],
+  ["src/code_health", "src/code_health/custom"],
+  ["src/code_health/checks/gtk_rules", "src/code_health/checks/gtk_rules/blueprint"],
+  ["src/code_health/checks/gtk_rules", "src/code_health/checks/gtk_rules/zig"],
+  [
+    "src/code_health/checks/gtk_rules/blueprint",
+    "src/code_health/checks/gtk_rules/zig"
+  ],
+  ["src/code_health/core", "src/code_health/paths"],
+  ["src/code_health", "src/code_health/core", "src/code_health/custom"],
+  ["src/code_health", "src/code_health/core", "src/code_health/paths"],
+  [
+    "src/code_health/checks/gtk_rules",
+    "src/code_health/checks/gtk_rules/blueprint",
+    "src/code_health/checks/gtk_rules/zig"
+  ],
+  [
+    "src/code_health",
+    "src/code_health/core",
+    "src/code_health/custom",
+    "src/code_health/paths"
+  ],
+]
