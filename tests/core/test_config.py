@@ -131,7 +131,7 @@ def test_unknown_keys_and_invalid_values_rejected() -> None:
 
 def test_load_config_reads_toml_and_defaults_on_missing(tmp_path: Path) -> None:
     assert isinstance(load_config(tmp_path), Config)
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         "[duplication]\nmin-lines = 4\n[common]\nincludes = ['docs/**']\n",
         encoding="utf-8",
     )
@@ -139,3 +139,78 @@ def test_load_config_reads_toml_and_defaults_on_missing(tmp_path: Path) -> None:
     loaded = load_config(tmp_path)
     assert loaded.duplication.min_lines == 4
     assert loaded.common.includes == ["docs/**"]
+
+
+def test_nested_config_layers_merge_and_scope(tmp_path: Path) -> None:
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nexcludes = ["dist/"]\n[directory-structure]\nmax-code-files = 5\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "sub" / "inner").mkdir(parents=True)
+    (tmp_path / "sibling").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[common]\n"
+        'excludes = ["generated/"]\n'
+        "[directory-structure]\n"
+        "max-code-files = 2\n",
+        encoding="utf-8",
+    )
+    config = load_config(tmp_path)
+    assert config.directory_structure.max_code_files == 2
+    assert "generated/" in config.common.excludes
+
+    (tmp_path / "sub" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub" / "inner" / "b.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub" / "generated" / "c.py").parent.mkdir()
+    (tmp_path / "sub" / "generated" / "c.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sibling" / "generated").mkdir()
+    (tmp_path / "sibling" / "generated" / "c.py").write_text(
+        "x = 1\n", encoding="utf-8"
+    )
+
+    from code_health.core.context import load_scan_context
+
+    ctx = load_scan_context(tmp_path, config)
+    files = ctx.files_for("directory-structure")
+    # Child exclude `generated/` is relative to `sub/`, not repo root.
+    assert "sub/generated/c.py" not in files
+    assert "sibling/generated/c.py" in files
+    assert ctx.section_for("directory-structure", "sub/inner/b.py").max_code_files == 2
+    assert (
+        ctx.section_for("directory-structure", "sibling/generated/c.py").max_code_files
+        == 5
+    )
+
+
+def test_legacy_config_name_and_nested_custom_checks_rejected(tmp_path: Path) -> None:
+    (tmp_path / "code-health.toml").write_text("", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"\.code-health\.toml"):
+        load_config(tmp_path)
+    (tmp_path / "code-health.toml").unlink()
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[custom-checks.foo]\ncommand = ["true"]\n', encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="root"):
+        load_config(tmp_path)
+
+
+def test_nested_common_excludes_relative_to_layer(tmp_path: Path) -> None:
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["**/*.py"]\n', encoding="utf-8"
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[common]\nexcludes = ["local_only.py"]\n', encoding="utf-8"
+    )
+    (tmp_path / "local_only.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub" / "local_only.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub" / "keep.py").write_text("x = 1\n", encoding="utf-8")
+
+    from code_health.core.context import load_scan_context
+
+    files = load_scan_context(tmp_path, load_config(tmp_path)).files_for("readability")
+    assert "local_only.py" in files
+    assert "sub/local_only.py" not in files
+    assert "sub/keep.py" in files

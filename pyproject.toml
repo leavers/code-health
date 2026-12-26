@@ -36,7 +36,7 @@ select = ["I", "F", "E", "ANN001", "ANN002", "ANN003"]
 "tests/**/*.py" = ["ANN001", "ANN002", "ANN003"]
 
 [tool.tombi.files]
-include = ["pyproject.toml", "code-health.toml"]
+include = ["pyproject.toml", ".code-health.toml"]
 
 [tool.tombi.format.rules]
 indent-style = "space"

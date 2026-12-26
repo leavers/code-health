@@ -158,6 +158,7 @@ def test_gtk_rules_three_state_and_runtime_failure_exit_codes(
     tmp_path: Path, monkeypatch
 ) -> None:
     (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "ok2.py").write_text("x = 2\n", encoding="utf-8")
     (tmp_path / "src" / "ok.py").write_text(
         '"""Doc."""\n\n\ndef ok() -> int:\n    """Return one."""\n    return 1\n',
         encoding="utf-8",
@@ -168,14 +169,14 @@ def test_gtk_rules_three_state_and_runtime_failure_exit_codes(
     assert main(["check", str(tmp_path), "--no-gitignore"]) == 0
 
     # 2. Explicitly disabled [gtk-rules] skips tool preflight even when selected.
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         '[gtk-rules]\nenabled = false\nincludes = ["src/**/*.zig"]\n',
         encoding="utf-8",
     )
     assert main(["check", "gtk-rules", str(tmp_path), "--no-gitignore"]) == 0
 
     # 3. Enabled [gtk-rules] with missing tools exits 2.
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         '[gtk-rules]\nincludes = ["src/**/*.zig"]\n', encoding="utf-8"
     )
     assert main(["check", "gtk-rules", str(tmp_path), "--no-gitignore"]) == 2

@@ -1,6 +1,6 @@
 # Custom Checks Protocol (v1)
 
-Project-specific checks are configured in `code-health.toml` under `[custom-checks.<name>]`.
+Project-specific checks are configured in `.code-health.toml` under `[custom-checks.<name>]`.
 
 ## Configuration & Trust Boundary
 
@@ -16,7 +16,7 @@ forbidden-token = "TODO"
 ```
 
 - `command` is executed directly without a shell (`start_new_session=True`) from the repository root with `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` cleared.
-- Running any selected custom check requires passing `--allow-custom-checks`, acknowledging that `code-health.toml` commands from the target workspace are trusted.
+- Running any selected custom check requires passing `--allow-custom-checks`, acknowledging that `.code-health.toml` commands from the target workspace are trusted.
 - `code-health list` inspects configuration names without launching any command.
 
 ## Stdin / Stdout JSON Contract

@@ -97,7 +97,7 @@ def test_serial_and_parallel_json_outputs_are_identical(
         "]}))\n",
         encoding="utf-8",
     )
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         _toml_custom_checks(
             {
                 "z-check": [sys.executable, str(helper)],
@@ -146,7 +146,7 @@ def test_single_custom_failure_keeps_other_results_and_list_skips_exec(
         "print(json.dumps(payload))\n",
         encoding="utf-8",
     )
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         _toml_custom_checks(
             {
                 "good": [sys.executable, str(good)],
@@ -176,7 +176,7 @@ def test_interrupt_cleans_up_custom_check_child_processes(tmp_path: Path) -> Non
     pid_file = tmp_path / "grandchild.pid"
     slow = tmp_path / "slow_group.py"
     write_slow_group_script(slow, pid_file)
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         _toml_custom_checks({"slow": [sys.executable, str(slow)]}, "timeout = 30"),
         encoding="utf-8",
     )

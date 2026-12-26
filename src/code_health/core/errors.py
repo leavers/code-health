@@ -6,7 +6,7 @@ class UsageError(Exception):
 
 
 class ConfigError(Exception):
-    """Malformed code-health.toml or failed tool preflight (exit 2)."""
+    """Malformed .code-health.toml or failed tool preflight (exit 2)."""
 
 
 class GitError(Exception):

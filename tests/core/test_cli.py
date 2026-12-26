@@ -51,7 +51,7 @@ def test_removed_legacy_options_exit_two(capsys) -> None:
 
 def test_help_and_list_commands(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         '[custom-checks.my-arch]\ncommand = ["echo", "hi"]\n',
         encoding="utf-8",
     )
@@ -136,6 +136,7 @@ def test_cli_check_end_to_end_exit_codes_and_custom_gate(
     tmp_path: Path, capsys
 ) -> None:
     (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "extra.py").write_text("x = 2\n", encoding="utf-8")
     (tmp_path / "src" / "clean.py").write_text(
         '"""Doc."""\n\n\ndef ok() -> int:\n    """Return one."""\n    return 1\n',
         encoding="utf-8",
@@ -149,7 +150,7 @@ def test_cli_check_end_to_end_exit_codes_and_custom_gate(
     assert main(["check", str(tmp_path), "--no-gitignore"]) == 1
     assert "[blocker]" in capsys.readouterr().out
 
-    (tmp_path / "code-health.toml").write_text(
+    (tmp_path / ".code-health.toml").write_text(
         '[custom-checks.ext]\ncommand = ["echo", "hi"]\n', encoding="utf-8"
     )
     assert main(["check", str(tmp_path), "--no-gitignore"]) == 2

@@ -82,13 +82,78 @@ def test_directory_structure_reports_count_singleton_and_respects_exclusions(
             "directory-structure": {
                 "max-code-files": 2,
                 "excludes": ["exempt/"],
+                "ignored-files": ["README.md"],
             }
         },
     )
     result = directory_structure(ctx)
 
-    assert result.notes == []
+    assert len(result.notes) == 1 and "exempt" in result.notes[0]
     assert [(b.rule, b.path, b.value, b.limit) for b in result.blockers] == [
         ("directory-count", "pkg", 3, 2),
         ("directory-singleton", "pkg/sub", 1, 1),
     ]
+
+
+def test_directory_structure_counts_non_code_files_and_independent_excludes(
+    tmp_path: Path,
+) -> None:
+    from code_health.core.config import load_config
+    from code_health.core.report import Report, render_human
+
+    (tmp_path / "win").mkdir()
+    for name in ("main.zig", "view.blp", "style.css"):
+        (tmp_path / "win" / name).write_text("x\n", encoding="utf-8")
+    (tmp_path / ".code-health.toml").write_text(
+        '[directory-structure]\nmax-code-files = 2\nsingleton-excludes = ["solo/"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "solo").mkdir()
+    (tmp_path / "solo" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "solo" / "b.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "solo" / "c.py").write_text("x = 3\n", encoding="utf-8")
+
+    ctx = load_scan_context(tmp_path, load_config(tmp_path))
+    result = directory_structure(ctx)
+    # `solo/` is exempt from singleton only, not count; `win` has 3 files.
+    assert [(b.rule, b.path) for b in result.blockers] == [
+        ("directory-count", "solo"),
+        ("directory-count", "win"),
+    ]
+
+    # Broad `excludes` silences singleton and surfaces a visible note, exit 0.
+    (tmp_path / "solo").mkdir(exist_ok=True)
+    for extra in ("b.py", "c.py"):
+        (tmp_path / "solo" / extra).unlink()
+    (tmp_path / ".code-health.toml").write_text(
+        '[directory-structure]\nexcludes = ["solo/"]\n', encoding="utf-8"
+    )
+    result2 = directory_structure(load_scan_context(tmp_path, load_config(tmp_path)))
+    assert result2.blockers == []
+    assert result2.notes and "solo" in result2.notes[0]
+    report = Report(command="check", repo="r", status="clean", checks={"d": result2})
+    assert "note:" in render_human(report)
+    assert report.to_dict()["status"] == "clean"
+
+
+def test_directory_structure_included_files_and_top_level_singleton(
+    tmp_path: Path,
+) -> None:
+    from code_health.core.config import load_config
+
+    (tmp_path / "top").mkdir()
+    (tmp_path / "top" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    # Top-level directories (parent is repo root) are NOT exempt from singleton.
+    ctx = load_scan_context(tmp_path, load_config(tmp_path))
+    assert [b.path for b in directory_structure(ctx).blockers] == ["top"]
+
+    (tmp_path / "top" / "notes.md").write_text("hi\n", encoding="utf-8")
+    # included-files selects only matching files; singleton still sees 1 file.
+    (tmp_path / ".code-health.toml").write_text(
+        '[directory-structure]\nincluded-files = ["*.md"]\n', encoding="utf-8"
+    )
+    only_md = directory_structure(load_scan_context(tmp_path, load_config(tmp_path)))
+    assert [(b.rule, b.path) for b in only_md.blockers] == [
+        ("directory-singleton", "top")
+    ]
+    assert "or document the exception" not in only_md.blockers[0].message
