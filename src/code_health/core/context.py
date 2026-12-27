@@ -21,7 +21,8 @@ from code_health.paths.ignore import (
 from code_health.paths.reach import (
     chain_has_positive_includes,
     chain_reaches_dir,
-    negated_exclude_reaches_dir,
+    negated_spec_reaches,
+    pattern_reaches_dir,
 )
 from code_health.preflight import GitEnvironment, detect_git_environment
 
@@ -45,7 +46,7 @@ class _WalkState:
     crossed_outside: bool
     in_git: bool
     via_dir_symlink: bool
-    include_roots: tuple[str, ...]
+    include_chains: tuple[tuple[str, PathSpec | None], ...]
     prune_rules: _PruneRules
     ignore_mode: str
 
@@ -270,62 +271,46 @@ class ScanContext:
             raise ExecutionError(f"{rel}: {error}") from error
 
 
-def _layer_include_patterns(config: Config, layered: bool) -> list[str]:
-    """Collect include patterns from one layer's own rules or merged config."""
-    patterns: list[str] = []
-    if layered:
-        for inc, _exc in config.layer_rules.values():
-            patterns.extend(inc)
-    else:
-        patterns.extend(config.common.includes)
-        for name in BUILTIN_CHECKS:
-            patterns.extend(getattr(config, name.replace("-", "_")).includes)
-        for custom in config.custom_checks.values():
-            patterns.extend(custom.includes)
-    return patterns
-
-
-def _include_roots(config: Config) -> tuple[str, ...]:
-    """Collect literal path prefixes of all include patterns across layers."""
+def _include_chain(config: Config) -> tuple[tuple[str, PathSpec | None], ...]:
+    """Collect positive include specs per config layer for special-dir descent."""
     layered = bool(config.layers)
-    roots: list[str] = []
+    pairs: list[tuple[str, PathSpec | None]] = []
     for base, layer_cfg in config.layers or [("", config)]:
-        for pattern in _layer_include_patterns(layer_cfg, layered):
-            if pattern.startswith("!"):
-                continue
-            cleaned = pattern.lstrip("/")
-            cut = min(
-                (idx for ch in ("*", "?", "[") if (idx := cleaned.find(ch)) != -1),
-                default=len(cleaned),
-            )
-            prefix = cleaned[:cut].rstrip("/")
-            # Keep empty-prefix patterns anchored only to `base` itself (not
-            # `base` as a directory prefix of arbitrary special children).
-            roots.append(
-                f"{base}/{prefix}"
-                if base and prefix
-                else f"{base}/"
-                if base
-                else prefix
-            )
-    return tuple(sorted(set(roots)))
+        patterns: list[str] = []
+        if layered:
+            for inc, _exc in layer_cfg.layer_rules.values():
+                patterns.extend(inc)
+        else:
+            patterns.extend(layer_cfg.common.includes)
+            for name in BUILTIN_CHECKS:
+                patterns.extend(getattr(layer_cfg, name.replace("-", "_")).includes)
+            for custom in layer_cfg.custom_checks.values():
+                patterns.extend(custom.includes)
+        positive = [p for p in patterns if not p.startswith("!")]
+        if positive:
+            pairs.append((base, _spec(positive)))
+    return tuple(pairs)
 
 
-def _include_touches_dir(rel: str, roots: tuple[str, ...]) -> bool:
-    """Return whether an include pattern can select inside special directory `rel`."""
-    prefix = f"{rel}/"
-    for root in roots:
-        if root.endswith("/"):
-            # Exact-base marker: only touch the directory itself, never
-            # recurse into arbitrary children merely under `root`.
-            base_dir = root[:-1]
-            if rel == base_dir:
-                return True
+def _include_touches_dir(
+    rel: str, include_chain: tuple[tuple[str, PathSpec | None], ...]
+) -> bool:
+    """Return whether a positive include pattern can select inside special dir `rel`.
+
+    Only layers governing `rel` apply (never a sibling subtree config). Patterns
+    are matched relative to their config `base`, respecting leading `/` anchoring.
+    """
+    for base, spec in include_chain:
+        sub = _layer_rel(rel, base)
+        if sub is None or spec is None:
             continue
-        if root and (
-            root == rel or root.startswith(prefix) or prefix.startswith(f"{root}/")
-        ):
-            return True
+        for pat in spec.patterns:
+            if (
+                pat.include is True
+                and pat.pattern
+                and pattern_reaches_dir(pat.pattern, sub, "")
+            ):
+                return True
     return False
 
 
@@ -448,20 +433,47 @@ def _check_cannot_reach(
     common_exc_pairs = _chain_for_dir(common_exc_chain, rel)
     common_inc_pairs = _chain_for_dir(common_inc_chain, rel)
 
-    if _chain_dir_excluded(rel, exc_chain) and not negated_exclude_reaches_dir(
+    if _chain_dir_excluded(rel, exc_chain) and not _chain_reinclude_reaches(
         exc_pairs, rel
     ):
         return True
     if chain_has_positive_includes(inc_pairs):
         # Tier 2 includes decide alone and override tiers 3/4 (common rules).
         return not chain_reaches_dir(inc_pairs, rel)
-    if _chain_dir_excluded(rel, common_exc_chain) and not negated_exclude_reaches_dir(
+    if _chain_dir_excluded(rel, common_exc_chain) and not _chain_reinclude_reaches(
         common_exc_pairs, rel
     ):
         return True
     if chain_has_positive_includes(common_inc_pairs):
         return not chain_reaches_dir(common_inc_pairs, rel)
     return special
+
+
+def _chain_reinclude_reaches(
+    exc_pairs: tuple[tuple[str, PathSpec | None], ...], rel: str
+) -> bool:
+    """Return whether a `!` rule could re-include a descendant of `rel`.
+
+    `rel` is a repo-relative directory; `!` patterns in `exc_pairs` are relative to
+    each layer's `base`. `target_rel` passed to `negated_spec_reaches` is relative to
+    `base` (`""` = the entire subtree of `base` when `rel` is an ancestor of `base`).
+    """
+    for base, spec in exc_pairs:
+        if spec is None:
+            continue
+        if not base:
+            target_rel = rel
+        elif rel == base:
+            target_rel = ""
+        elif rel.startswith(f"{base}/"):
+            target_rel = rel[len(base) + 1 :]
+        elif base.startswith(f"{rel}/"):
+            target_rel = ""
+        else:
+            continue
+        if negated_spec_reaches(spec, target_rel):
+            return True
+    return False
 
 
 def _chain_for_dir(
@@ -496,7 +508,7 @@ def _descend_dir(
             return
         if state.ignore_mode != "disabled" and dir_ignored_by_pathspec(state.root, rel):
             return
-    if special and not _include_touches_dir(rel, state.include_roots):
+    if special and not _include_touches_dir(rel, state.include_chains):
         return
     next_state = _WalkState(
         root=state.root,
@@ -504,7 +516,7 @@ def _descend_dir(
         crossed_outside=outside,
         in_git=in_git,
         via_dir_symlink=state.via_dir_symlink or item.is_symlink(),
-        include_roots=state.include_roots,
+        include_chains=state.include_chains,
         prune_rules=state.prune_rules,
         ignore_mode=state.ignore_mode,
     )
@@ -575,7 +587,7 @@ def load_scan_context(
         crossed_outside=False,
         in_git=False,
         via_dir_symlink=False,
-        include_roots=_include_roots(config),
+        include_chains=_include_chain(config),
         prune_rules=prune_rules,
         ignore_mode=env.mode,
     )

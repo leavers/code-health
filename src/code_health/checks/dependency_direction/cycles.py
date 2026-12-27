@@ -174,14 +174,6 @@ class _CycleSearch:
             )
         self.result[key] = [comp[idx] for idx in path] + [comp[start]]
 
-    def _walk_budget(self, count: int) -> None:
-        """Charge reachability-search visits against the step budget."""
-        self.steps += count
-        if self.steps > self.max_steps:
-            raise ExecutionError(
-                "package dependency cycle search exceeded complexity limit"
-            )
-
     def _step_budget(self, count: int = 1) -> None:
         """Increment search step counter by ``count`` and reject runaway traversals."""
         self.steps += count
@@ -204,7 +196,7 @@ class _CycleSearch:
                 if prev > start and prev not in can_back:
                     can_back.add(prev)
                     queue.append(prev)
-        self._walk_budget(visits)
+        self._step_budget(visits)
         if len(can_back) < 2:
             return set()
         reachable: set[int] = {start}
@@ -217,7 +209,7 @@ class _CycleSearch:
                 if nxt in can_back and nxt not in reachable:
                     reachable.add(nxt)
                     queue.append(nxt)
-        self._walk_budget(visits)
+        self._step_budget(visits)
         return reachable if len(reachable) >= 2 else set()
 
     def run_component(self, comp: list[str], adj: dict[str, set[str]]) -> None:
@@ -689,13 +681,12 @@ def package_blockers(context: ScanContext) -> list[Blocker]:
     # remove targets and edges into them, while explicit `includes` can pull in
     # `.gitignore`-ignored files). `__init__.py` package boundaries stay physical.
     repo_files = set(context.all_present_files())
+    selected = set(context.files_for("dependency-direction"))
     blockers: list[Blocker] = []
     for pkg_lang in _LANG_MATCH:
         pool = _eligible_pool(context, pkg_lang, by_base)
         if not pool:
             continue
-        selected = set(context.files_for("dependency-direction"))
-        selected.update(pool)
         known = {
             rel
             for rel in repo_files & selected

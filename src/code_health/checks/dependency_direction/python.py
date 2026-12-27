@@ -205,7 +205,7 @@ def _file_targets(
 ) -> list[str]:
     """Parse one Python file and return deduplicated runtime import targets."""
     try:
-        tree = ast.parse(content, filename=source)
+        tree = ast.parse(content.removeprefix("\ufeff"), filename=source)
     except SyntaxError:
         return []
     visitor = _RuntimeImportVisitor()

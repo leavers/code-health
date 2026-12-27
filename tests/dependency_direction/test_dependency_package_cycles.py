@@ -83,7 +83,7 @@ def _two_pkg_repo(repo: Path, config_toml: str) -> None:
         {
             ".code-health.toml": config_toml,
             "src/pkg_a/__init__.py": "",
-            "src/pkg_a/a.py": "import pkg_b.b\n",
+            "src/pkg_a/a.py": "from pkg_b.b import VALUE\n",
             "src/pkg_a/d.py": "VALUE = 1\n",
             "src/pkg_b/__init__.py": "",
             "src/pkg_b/b.py": "VALUE = 2\n",
@@ -112,7 +112,7 @@ def test_package_cycles_disabled_by_default(tmp_path: Path) -> None:
         tmp_path,
         {
             "src/pkg_a/__init__.py": "",
-            "src/pkg_a/a.py": "import pkg_b.b\n",
+            "src/pkg_a/a.py": "from pkg_b.b import VALUE\n",
             "src/pkg_b/__init__.py": "",
             "src/pkg_b/b.py": "VALUE = 1\n",
             "src/pkg_b/c.py": "import pkg_a.a\n",
@@ -206,7 +206,7 @@ def test_type_checking_excluded_and_runtime_imports_kept(tmp_path: Path) -> None
                 "from typing import TYPE_CHECKING\n"
                 "import typing as t\n"
                 "if TYPE_CHECKING:\n"
-                "    import pkg_b.b\n"
+                "    from pkg_b.b import VALUE\n"
                 "if t.TYPE_CHECKING:\n"
                 "    from pkg_b import b as _b\n"
                 "def inside() -> None:\n"
@@ -225,7 +225,7 @@ def test_type_checking_excluded_and_runtime_imports_kept(tmp_path: Path) -> None
         tmp_path,
         {
             "src/pkg_a/a.py": (
-                "def load() -> None:\n    import pkg_b.b\n    _ = pkg_b.b\n"
+                "def load() -> None:\n    from pkg_b.b import VALUE\n    _ = pkg_b.b\n"
             ),
         },
     )
@@ -242,7 +242,7 @@ def test_type_checking_excluded_and_runtime_imports_kept(tmp_path: Path) -> None
                 "if typing.TYPE_CHECKING:\n"
                 "    pass\n"
                 "else:\n"
-                "    import pkg_b.b\n"
+                "    from pkg_b.b import VALUE\n"
             ),
         },
     )
@@ -259,7 +259,7 @@ def test_type_checking_excluded_and_runtime_imports_kept(tmp_path: Path) -> None
                 "if not TYPE_CHECKING:\n"
                 "    pass\n"
                 "else:\n"
-                "    import pkg_b.b\n"
+                "    from pkg_b.b import VALUE\n"
             ),
         },
     )
@@ -271,7 +271,7 @@ def test_type_checking_excluded_and_runtime_imports_kept(tmp_path: Path) -> None
             "src/pkg_a/a.py": (
                 "from typing import TYPE_CHECKING\n"
                 "if not TYPE_CHECKING:\n"
-                "    import pkg_b.b\n"
+                "    from pkg_b.b import VALUE\n"
             ),
         },
     )
@@ -1012,3 +1012,15 @@ def test_package_cycle_format_shows_witness_chain_and_all_edges() -> None:
 
 def _invoke_toml_repo(tmp_path: Path):
     return dependency_direction(load_scan_context(tmp_path, load_config(tmp_path)))
+
+
+def test_utf8_bom_python_files_keep_package_import_edges(tmp_path: Path) -> None:
+    """UTF-8 BOM must be stripped before `ast.parse` so package edges survive."""
+    _two_pkg_repo(tmp_path, "[dependency-direction.python]\npackage-cycles = true\n")
+    # Overwrite one side of the package cycle with a BOM-prefixed source file.
+    (tmp_path / "src" / "pkg_a" / "a.py").write_bytes(
+        b"\xef\xbb\xbffrom pkg_b.b import VALUE\n"
+    )
+
+    result = dependency_direction(_py_context(tmp_path))
+    assert [b.rule for b in result.blockers].count(RULE_NAME) == 1

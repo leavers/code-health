@@ -659,3 +659,69 @@ def test_single_star_include_does_not_prune_excluded_external_symlink_descend(
     assert _assert_external_symlink_not_descended(
         repo, monkeypatch, "sub/a/external"
     ) == ["sub/a/main.py"]
+
+
+@pytest.mark.parametrize(
+    ("include_pattern", "selected_file"),
+    [
+        ("sub/a/external/[!x]ervice.py", "service.py"),
+        ("sub/a/[^x]xternal/*.py", "sub.py"),
+    ],
+)
+def test_character_class_include_does_not_prune_matching_external_symlink(
+    tmp_path: Path, include_pattern: str, selected_file: str
+) -> None:
+    """`[!x]` and `[^x]` classes follow gitignore rules without false pruning."""
+    from code_health.core.config import load_config
+
+    repo, outside = _repo_with_external_symlink(tmp_path)
+    if selected_file == "service.py":
+        (outside / "service.py").write_text("y = 2\n", encoding="utf-8")
+    (repo / ".code-health.toml").write_text(
+        f'[common]\nincludes = ["{include_pattern}"]\n', encoding="utf-8"
+    )
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    assert ctx.files_for("dependency-direction") == [f"sub/a/external/{selected_file}"]
+
+
+def test_mixed_positive_and_negated_includes_do_not_keep_excluded_symlink_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `!` negated include rule is never positive reachability evidence."""
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(
+        '[common]\nexcludes = ["sub/a/external/"]\n'
+        "[dependency-direction]\n"
+        'includes = ["sub/a/*.py", "!sub/a/external/**"]\n',
+        encoding="utf-8",
+    )
+    assert _assert_external_symlink_not_descended(
+        repo, monkeypatch, "sub/a/external"
+    ) == ["sub/a/main.py"]
+
+
+def test_double_bang_negated_pattern_handles_literal_bang_dir(
+    tmp_path: Path,
+) -> None:
+    """`!!sub/a/!external/sub.py` re-includes literal `!external`, not `external`."""
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    outside_bang = tmp_path / "outside-bang"
+    outside_bang.mkdir()
+    (outside_bang / "sub.py").write_text("z = 1\n", encoding="utf-8")
+    (repo / "sub" / "a" / "!external").symlink_to(
+        outside_bang, target_is_directory=True
+    )
+    (repo / ".code-health.toml").write_text(
+        "[readability]\n"
+        'excludes = ["sub/a/!external/", "!sub/a/!external/sub.py"]\n'
+        'includes = ["sub/a/!external/sub.py"]\n',
+        encoding="utf-8",
+    )
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    # Tier 1 excludes `!external/` is negated by `!sub/a/!external/sub.py` on the file;
+    # tier 2 `includes` then selects it, so `sub/a/!external` must NOT be pruned.
+    assert ctx.files_for("readability") == ["sub/a/!external/sub.py"]
