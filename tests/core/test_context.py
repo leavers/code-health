@@ -434,6 +434,26 @@ def test_root_common_without_excludes_keeps_defaults_and_empty_list_disables(
     ]
 
 
+def _assert_external_symlink_not_descended(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, link_rel: str
+) -> list[str]:
+    real_scandir = os.scandir
+    forbidden = repo / link_rel
+
+    def guarded_scandir(path: os.PathLike[str] | str = "."):
+        # Compare logical path (without resolving symlinks) as recursion uses it.
+        if Path(path) == forbidden:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    return ctx.files_for("dependency-direction")
+
+
 @pytest.mark.parametrize("pattern", ["/[ab]/main.py", "a/main.py", "a/**/*.py"])
 def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
     tmp_path: Path, monkeypatch, pattern: str
@@ -452,17 +472,42 @@ def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
         encoding="utf-8",
     )
 
-    real_scandir = os.scandir
+    assert _assert_external_symlink_not_descended(
+        repo, monkeypatch, "sub/external"
+    ) == ["sub/a/main.py"]
 
-    def guarded_scandir(path: os.PathLike[str] | str = "."):
-        # Compare logical path (without resolving symlinks) as recursion uses it.
-        if Path(path) == repo / "sub" / "external":
-            raise PermissionError(13, "Permission denied", os.fspath(path))
-        return real_scandir(path)
 
-    monkeypatch.setattr(os, "scandir", guarded_scandir)
-    from code_health.core.config import load_config
+@pytest.mark.parametrize(
+    "root_excludes_sub",
+    [False, True],
+)
+def test_nested_excludes_prune_external_symlink_under_included_dir(
+    tmp_path: Path, monkeypatch, root_excludes_sub: bool
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sub.py").write_text("y = 1\n", encoding="utf-8")
 
-    cfg = load_config(repo)
-    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
-    assert ctx.files_for("dependency-direction") == ["sub/a/main.py"]
+    repo = tmp_path / "repo"
+    (repo / "sub" / "a").mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "sub" / "a" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "sub" / "a" / "external").symlink_to(outside, target_is_directory=True)
+
+    # Root includes only `main.py` literally (so tier 2 `includes` of other
+    # checks do not reach inside `external/`), and nested config excludes
+    # `a/external/` via `[common]` or `[dependency-direction]`.
+    root_exc = '[common]\nincludes = ["sub/a/main.py"]\n'
+    if root_excludes_sub:
+        root_exc += 'excludes = ["sub/a/external/"]\n'
+    (repo / ".code-health.toml").write_text(root_exc, encoding="utf-8")
+    (repo / "sub" / ".code-health.toml").write_text(
+        "[dependency-direction]\n"
+        'includes = ["a/main.py"]\n'
+        'excludes = ["a/external/"]\n',
+        encoding="utf-8",
+    )
+
+    assert _assert_external_symlink_not_descended(
+        repo, monkeypatch, "sub/a/external"
+    ) == ["sub/a/main.py"]

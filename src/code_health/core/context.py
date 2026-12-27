@@ -16,7 +16,6 @@ from code_health.core.errors import ExecutionError
 from code_health.paths.git import git_ignored_set
 from code_health.paths.ignore import (
     dir_ignored_by_pathspec,
-    matches_patterns,
     pathspec_ignored_set,
 )
 from code_health.preflight import GitEnvironment, detect_git_environment
@@ -42,7 +41,12 @@ class _WalkState:
     in_git: bool
     via_dir_symlink: bool
     include_roots: tuple[str, ...]
-    common_excludes: tuple[str, ...]
+    # (per-check exclude chains, common exclude chain, per-check include chains)
+    prune_rules: tuple[
+        tuple[tuple[_LayerRules, ...], ...],
+        tuple[_LayerRules, ...],
+        tuple[tuple[_LayerRules, ...], ...],
+    ]
     ignore_mode: str
 
 
@@ -378,13 +382,87 @@ def _scan_dir(
             entries.append(ScannedEntry(rel, special, False, state.via_dir_symlink))
 
 
-def _dir_excluded(rel: str, patterns: tuple[str, ...]) -> bool:
-    """Match excludes against a directory path including directory-only globs."""
-    if not patterns:
-        return False
-    return matches_patterns(f"{rel}/", list(patterns)) or matches_patterns(
-        rel, list(patterns)
-    )
+def _layer_exc_hit(rel: str, layer: _LayerRules) -> bool | None:
+    """Return True (excluded), False (`!` re-included), or None (no match)."""
+    sub = _layer_rel(rel, layer.base)
+    if sub is None or layer.exc is None:
+        return None
+    sub_dir = sub if sub.endswith("/") else f"{sub}/"
+    hit = layer.exc.check_file(sub_dir).include
+    return hit if hit is not None else layer.exc.check_file(sub).include
+
+
+def _chain_dir_excluded(rel: str, chain: tuple[_LayerRules, ...]) -> bool:
+    """Apply layer excludes along root-to-leaf chain (`!` re-includes)."""
+    excluded = False
+    for layer in chain:
+        hit = _layer_exc_hit(rel, layer)
+        if hit is not None:
+            excluded = hit
+    return excluded
+
+
+def _chain_inc_hit(rel: str, chain: tuple[_LayerRules, ...]) -> bool:
+    """Match `rel` or descendants against positive `includes` along a chain."""
+    matched = False
+    # Check both the directory itself (trailing slash for dir-only patterns)
+    # and a synthetic child so `sub/**/*.py` patterns inside `rel` also match.
+    candidates = (f"{rel}/", f"{rel}/__probe__.py")
+    for cand in candidates:
+        matched = False
+        for layer in chain:
+            sub = _layer_rel(cand, layer.base)
+            if sub is None or layer.inc is None:
+                continue
+            hit = layer.inc.check_file(sub).include
+            if hit is True:
+                matched = True
+            elif hit is False:
+                matched = False
+        if matched:
+            return True
+    return False
+
+
+def _dir_excluded_for_all(
+    rel: str,
+    prune_rules: tuple[
+        tuple[tuple[_LayerRules, ...], ...],
+        tuple[_LayerRules, ...],
+        tuple[tuple[_LayerRules, ...], ...],
+    ],
+) -> bool:
+    """Prune a symlink only when EVERY check excludes it at tiers 1 or 3.
+
+    Mirrors `ScanContext._is_selected`: tier 1 (`check.excludes`) beats tier 2
+    (`check.includes`) and tier 3 (`common.excludes`); when tier 1 has no
+    exclude match, tier 2 positive includes (if any) win over tier 3.
+    """
+    check_chains, common_chain, check_inc_chains = prune_rules
+    # Tier 1 (check excludes) beats tier 2 (check includes), which beats
+    # tier 3 (common excludes). For each check: prune iff its tier 1 excludes
+    # `rel`, OR (its positive includes do not reach inside `rel` AND common
+    # excludes do). Prune the symlink only if every check satisfies that.
+    common_exc = _chain_dir_excluded(rel, common_chain)
+    for exc_chain, inc_chain in zip(check_chains, check_inc_chains, strict=True):
+        if _chain_dir_excluded(rel, exc_chain):
+            continue
+        # Tier 2 `includes` override tier 3 `common.excludes` only when the
+        # pattern matches inside `rel` AND the pattern is not a blanket glob
+        # restricted elsewhere? No: per `_is_selected`, tier 2 `includes` does
+        # NOT check tier 3 `common.excludes` at all (`_is_selected` returns
+        # `_match_chain(check.inc)` directly when `check_has_inc` is True!).
+        # Therefore a check with positive `includes` reaching inside `rel`
+        # genuinely CAN select inside `rel` despite `common.excludes`, so we
+        # must NOT prune on common excludes alone for such a check.
+        has_inc = _has_non_negated_pattern(list(inc_chain))
+        if has_inc:
+            if _chain_inc_hit(rel, inc_chain):
+                return False
+            continue
+        if not common_exc:
+            return False
+    return True
 
 
 def _descend_dir(
@@ -401,7 +479,8 @@ def _descend_dir(
     if item.is_symlink() or outside:
         # Prune ignored/excluded symlinks before descending (git check-ignore
         # cannot handle paths beyond a symlink, so use pathspec semantics).
-        if _dir_excluded(rel, state.common_excludes):
+        # Prune only when no check can select inside this symlink.
+        if _dir_excluded_for_all(rel, state.prune_rules):
             return
         if state.ignore_mode != "disabled" and dir_ignored_by_pathspec(state.root, rel):
             return
@@ -414,7 +493,7 @@ def _descend_dir(
         in_git=in_git,
         via_dir_symlink=state.via_dir_symlink or item.is_symlink(),
         include_roots=state.include_roots,
-        common_excludes=state.common_excludes,
+        prune_rules=state.prune_rules,
         ignore_mode=state.ignore_mode,
     )
     _scan_dir(Path(item.path), rel, next_state, entries)
@@ -448,9 +527,26 @@ def load_scan_context(
         raise ExecutionError(f"{root}: {error}") from error
 
     layers = config.layers or [("", config)]
-    common_excludes = tuple(
-        pattern for base, cfg in layers if not base for pattern in cfg.common.excludes
-    ) or tuple(config.common.excludes)
+    layered = bool(config.layers)
+    names: list[tuple[str, str | None]] = [(n, None) for n in BUILTIN_CHECKS] + [
+        (f"custom:{n}", n) for n in config.custom_checks
+    ]
+    check_chains: list[tuple[_LayerRules, ...]] = []
+    check_inc_chains: list[tuple[_LayerRules, ...]] = []
+    for label, cname in names:
+        exc_layers: list[_LayerRules] = []
+        inc_layers: list[_LayerRules] = []
+        for base, cfg in layers:
+            inc, exc = _own_rules(cfg, layered, label, cname)
+            exc_layers.append(_LayerRules(base, None, _spec(exc)))
+            inc_layers.append(_LayerRules(base, _spec(inc), None))
+        check_chains.append(tuple(exc_layers))
+        check_inc_chains.append(tuple(inc_layers))
+    common_chain = tuple(
+        _LayerRules(base, None, _spec(_own_rules(cfg, layered, "common", None)[1]))
+        for base, cfg in layers
+    )
+    prune_rules = (tuple(check_chains), common_chain, tuple(check_inc_chains))
 
     state = _WalkState(
         root=root,
@@ -459,7 +555,7 @@ def load_scan_context(
         in_git=False,
         via_dir_symlink=False,
         include_roots=_include_roots(config),
-        common_excludes=common_excludes,
+        prune_rules=prune_rules,
         ignore_mode=env.mode,
     )
     entries: list[ScannedEntry] = []

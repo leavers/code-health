@@ -377,7 +377,7 @@ def test_r4_root_level_regular_package_non_pkg_subdir_does_not_shadow(
     # a/ns/main.py belongs to package `a` and must import top-level `b`, not a/ns/b.
     pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
     assert len(pkg) == 1 and "a <-> b" in pkg[0].message
-    assert "b/mod.py" in pkg[0].message
+    assert "a/ns/main.py -> b/mod.py" in pkg[0].message
 
 
 def test_r4_zig_test_prefixed_identifier_keeps_production_imports(
