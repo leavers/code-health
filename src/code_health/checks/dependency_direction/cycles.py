@@ -79,9 +79,13 @@ def _tarjan_step(adj: dict[str, set[str]], state: _TarjanState) -> None:
 
 
 def _can_reach_start(
-    node: int, mask: int, start_bit: int, adj_mask: dict[int, int]
+    state: tuple[int, int],
+    start_bit: int,
+    adj_mask: dict[int, int],
+    on_visit: Callable[[int], None] | None = None,
 ) -> bool:
     """Return whether ``node`` can reach ``start`` without revisiting ``mask``."""
+    node, mask = state
     if adj_mask[node] & start_bit:
         return True
     seen = mask
@@ -93,6 +97,8 @@ def _can_reach_start(
         nxt_bits = avail & ~seen
         if not nxt_bits:
             continue
+        if on_visit is not None:
+            on_visit(nxt_bits.bit_count())
         seen |= nxt_bits
         while nxt_bits:
             lsb = nxt_bits & -nxt_bits
@@ -121,7 +127,7 @@ class _StartState:
     seen_states: set[tuple[int, int]]
     path: list[int]
     call_stack: list[tuple[int, int, int]]
-    budget: Callable[[], None] | None = None
+    budget: Callable[[int], None] | None = None
 
     def try_push(self, nxt: int, mask: int, branch_count: int) -> None:
         """Push ``nxt`` when unvisited, unseen as a state, and still reaching start."""
@@ -135,8 +141,10 @@ class _StartState:
         self.seen_states.add(state)
         if branch_count > 1:
             if self.budget is not None:
-                self.budget()
-            if not _can_reach_start(nxt, next_mask, self.start_bit, self.adj_mask):
+                self.budget(1)
+            if not _can_reach_start(
+                (nxt, next_mask), self.start_bit, self.adj_mask, self.budget
+            ):
                 return
         self.path.append(nxt)
         self.call_stack.append((nxt, next_mask, 0))
@@ -174,9 +182,9 @@ class _CycleSearch:
                 "package dependency cycle search exceeded complexity limit"
             )
 
-    def _step_budget(self) -> None:
-        """Increment search step counter and reject runaway traversals."""
-        self.steps += 1
+    def _step_budget(self, count: int = 1) -> None:
+        """Increment search step counter by ``count`` and reject runaway traversals."""
+        self.steps += count
         if self.steps > self.max_steps:
             raise ExecutionError(
                 "package dependency cycle search exceeded complexity limit"
@@ -296,8 +304,7 @@ def simple_cycle_sets(
     states. Raises ExecutionError if distinct node sets exceed ``limit`` or the
     search step budget is exhausted.
     """
-    max_steps = max(limit * 1000, 5_000_000)
-    search = _CycleSearch(limit=limit, max_steps=max_steps)
+    search = _CycleSearch(limit=limit)
     for component in strong_components(adj):
         search.run_component(component, adj)
     return search.result
@@ -387,7 +394,12 @@ def _cycle_blocker(
     suffix = f" ({'; '.join(details)})" if details else ""
     cycle_label = " <-> ".join(ordered)
     message = f"package cycle: {cycle_label}{suffix}"
-    return Blocker(rule=rule, message=message, path=path)
+    return Blocker(
+        rule=rule,
+        message=message,
+        path=path,
+        cycle_order=(len(cycle_set), tuple(ordered)),
+    )
 
 
 GraphParts = tuple[dict[str, set[str]], dict[str, list[str]], Any]
@@ -665,8 +677,7 @@ def _find_language_cycles(
         cs: format_cycle_blockers(rule, [cs], evidence, ignore_map[cs])
         for cs in candidates
     }
-    ordered = sorted(candidates, key=lambda cs: (len(cs), sorted(cs)))
-    return [b for cs in ordered for b in by_set[cs]]
+    return [b for cs in candidates for b in by_set[cs]]
 
 
 def package_blockers(context: ScanContext) -> list[Blocker]:
@@ -677,9 +688,7 @@ def package_blockers(context: ScanContext) -> list[Blocker]:
     # by their governing layer for dependency-direction (so explicit `excludes`
     # remove targets and edges into them, while explicit `includes` can pull in
     # `.gitignore`-ignored files). `__init__.py` package boundaries stay physical.
-    repo_files = set(context.physical_files()) | {
-        entry.rel for entry in context._entries if not entry.is_broken
-    }
+    repo_files = set(context.all_present_files())
     blockers: list[Blocker] = []
     for pkg_lang in _LANG_MATCH:
         pool = _eligible_pool(context, pkg_lang, by_base)
@@ -699,7 +708,13 @@ def package_blockers(context: ScanContext) -> list[Blocker]:
             cfg_map=by_base,
         )
         blockers.extend(_find_language_cycles(pkg_lang, run, policy))
-    return _dedup_stable(blockers)
+    unique = _dedup_stable(blockers)
+    regular = [b for b in unique if b.cycle_order is None]
+    cycles_sorted = sorted(
+        (b for b in unique if b.cycle_order is not None),
+        key=lambda b: b.cycle_order or (0, ()),
+    )
+    return regular + cycles_sorted
 
 
 def _dedup_stable(blockers: list[Blocker]) -> list[Blocker]:

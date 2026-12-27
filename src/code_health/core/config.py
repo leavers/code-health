@@ -755,14 +755,14 @@ def load_config(directory: Path) -> Config:
         """Parse one layer's ancestor-chain config and attach its own rules."""
         cfg = parse_config(raw_layer)
         cfg.layer_rules = _raw_rules(raw_by_base.get(base, {}))
-        if base == "" and "common" not in cfg.layer_rules:
-            # Root layer carries default common excludes when root TOML omits
-            # [common] (or omits its excludes), even with only nested TOMLs.
-            inc, exc = cfg.common.includes, cfg.common.excludes
-            raw_common = raw_by_base.get("", {}).get("common", {})
-            if "excludes" in raw_common:
-                exc = list(cfg.common.excludes)
-            cfg.layer_rules["common"] = (list(inc), list(exc))
+        if base == "":
+            # Root layer carries resolved common includes/excludes (including
+            # defaults when [common] or its `excludes` is omitted), so explicit
+            # excludes=[] still disables defaults while bare [common] keeps them.
+            cfg.layer_rules["common"] = (
+                list(cfg.common.includes),
+                list(cfg.common.excludes),
+            )
         return cfg
 
     layers: list[tuple[str, Config]] = [

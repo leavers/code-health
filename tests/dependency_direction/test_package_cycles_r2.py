@@ -357,3 +357,116 @@ def test_r3_package_blocker_sort_order_survives_report(tmp_path: Path) -> None:
     assert messages.index(next(m for m in messages if "a <-> b" in m)) < messages.index(
         next(m for m in messages if "d <-> e <-> f" in m)
     )
+
+
+def test_r4_root_level_regular_package_non_pkg_subdir_does_not_shadow(
+    tmp_path: Path,
+) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": TOML_PY_ON,
+            "a/__init__.py": "",
+            "a/ns/main.py": "import b.mod\n",
+            "a/ns/b/mod.py": "",
+            "b/__init__.py": "",
+            "b/mod.py": "",
+            "b/back.py": "import a.ns.main\n",
+        },
+    )
+    # a/ns/main.py belongs to package `a` and must import top-level `b`, not a/ns/b.
+    pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    assert len(pkg) == 1 and "a <-> b" in pkg[0].message
+
+
+def test_r4_zig_test_prefixed_identifier_keeps_production_imports(
+    tmp_path: Path,
+) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                "[dependency-direction.zig]\npackage-cycles = true\n"
+            ),
+            "src/a/main.zig": (
+                'const value = @import("../b/value.zig").value;\n'
+                "const test_config = struct { v: usize };\n"
+                'pub const cfg = test_config{ .v = @import("../b/extra.zig").v };\n'
+            ),
+            "src/b/value.zig": ('const back = @import("../a/main.zig").value;\n'),
+            "src/b/extra.zig": "pub const v: usize = 2;\n",
+        },
+    )
+    for enabled in ("false", "true"):
+        (tmp_path / ".code-health.toml").write_text(
+            "[dependency-direction.zig]\n"
+            f"package-cycles = true\ninclude-zig-tests = {enabled}\n",
+            encoding="utf-8",
+        )
+        pkg = _invoke_pkg_blockers(tmp_path, "zig-package-cycle")
+        assert len(pkg) == 1 and "src/a <-> src/b" in pkg[0].message
+
+
+def test_r4_outside_symlink_init_and_build_zig_ignored(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    _write_files(outside, {"__init__.py": "", "build.zig": ""})
+    from code_health.checks.dependency_direction.python import _python_init_dirs
+    from code_health.checks.dependency_direction.zig import (
+        _parse_build_zig_modules,
+    )
+
+    (tmp_path / "pkg").mkdir(parents=True)
+    (tmp_path / "pkg" / "__init__.py").symlink_to(outside / "__init__.py")
+    (tmp_path / "pkg" / "sub").mkdir()
+    (tmp_path / "pkg" / "sub" / "mod.py").write_text("", encoding="utf-8")
+    assert _python_init_dirs(tmp_path) == set()
+    (tmp_path / "build.zig").symlink_to(outside / "build.zig")
+    assert _parse_build_zig_modules(tmp_path) == {}
+
+
+def test_r4_file_level_ts_extensions_unchanged_by_default(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "a.ts": 'import { b } from "./b";\n',
+            "b.mts": 'import { a } from "./a";\n',
+        },
+    )
+    result = _invoke_toml_repo(tmp_path)
+    assert [b for b in result.blockers if b.rule == "dependency-cycle"] == []
+
+
+def test_r4_mixed_language_and_custom_same_name_sorting(tmp_path: Path) -> None:
+    from code_health.core.models import Blocker, CheckResult
+
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                "[dependency-direction.python]\npackage-cycles = true\n"
+                "[dependency-direction.zig]\npackage-cycles = true\n"
+            ),
+            "z1/a.py": "import z2.b\n",
+            "z2/b.py": "import z1.a\n",
+            "z3/c.py": "",
+            "zig_a/m.zig": 'const x = @import("../zig_b/n.zig").x;\n',
+            "zig_b/n.zig": 'const x = @import("../zig_a/m.zig").x;\n',
+        },
+    )
+    # Make z1/z2/z3 a 3-cycle so size-3 comes after size-2 zig cycle.
+    (tmp_path / "z2/b.py").write_text("import z3.c\n", encoding="utf-8")
+    (tmp_path / "z3/c.py").write_text("import z1.a\n", encoding="utf-8")
+    result = _invoke_toml_repo(tmp_path)
+    pkg = [b for b in result.blockers if b.cycle_order is not None]
+    assert len(pkg) == 2
+    assert pkg[0].rule == "zig-package-cycle"
+    assert pkg[1].rule == "python-package-cycle"
+    assert result.sorted_blockers()[-2:] == pkg
+
+    # Custom check emitting a blocker with the same rule name must not be
+    # reclassified as a package cycle.
+    custom = Blocker(rule="python-package-cycle", message="custom", path="a.py")
+    cyc = pkg[1]
+    mixed = CheckResult(blockers=[cyc, custom])
+    assert mixed.sorted_blockers() == [custom, cyc]
+    assert "cycle_order" not in cyc.to_dict()

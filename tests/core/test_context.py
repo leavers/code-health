@@ -398,3 +398,37 @@ def test_custom_check_named_common_rejected_in_config(tmp_path: Path) -> None:
         from code_health.core.config import load_config
 
         load_config(tmp_path)
+
+
+def test_root_common_without_excludes_keeps_defaults_and_empty_list_disables(
+    tmp_path: Path,
+) -> None:
+    from code_health.core.config import load_config
+
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "vendor.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["**/*.py"]\n', encoding="utf-8"
+    )
+    ctx = load_scan_context(
+        tmp_path,
+        load_config(tmp_path),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx.files_for("dependency-direction") == ["src/app.py"]
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["**/*.py"]\nexcludes = []\n', encoding="utf-8"
+    )
+    ctx = load_scan_context(
+        tmp_path,
+        load_config(tmp_path),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx.files_for("dependency-direction") == [
+        "node_modules/vendor.py",
+        "src/app.py",
+    ]

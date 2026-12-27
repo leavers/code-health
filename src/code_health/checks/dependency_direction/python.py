@@ -83,33 +83,33 @@ def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     current = directory
     while current and current in py_init_dirs:
         current = current.rsplit("/", 1)[0] if "/" in current else ""
-    # Order from least specific (outermost sys.path root) to most specific so
-    # non-package directories do not shadow sibling top-level packages: for
-    # `src/pkg/ns` (pkg is regular, ns is not) search `src` before `.` before
-    # `src/pkg` (if ever added). Only roots above the regular package's top
-    # parent plus repository root participate.
-    candidates: list[str] = []
-    parent = current or directory
-    while parent:
-        candidates.append(parent)
-        parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
-    candidates.reverse()  # outermost first (e.g. "src", then "src/pkg/ns" fallback)
-    roots: list[str] = [r for r in candidates if r not in py_init_dirs]
-    # For non-package leaf dirs (like src/mod_a/sub without __init__.py), only
-    # include outermost non-package root + "" unless explicit PYTHONPATH layout
-    # (file directly under `src` or non-package child inside regular package).
+    if directory not in py_init_dirs and current != directory:
+        # Non-package subdirectory inside a regular package: only directories
+        # above the regular package chain (e.g. `src` for `src/pkg/ns`) plus
+        # repo root are search roots; subdirs like `src/pkg/ns` or `a/ns` must
+        # never shadow sibling top-level packages.
+        outer: list[str] = []
+        parent = current
+        while parent:
+            if parent not in py_init_dirs:
+                outer.append(parent)
+            parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+        outer.reverse()
+        roots = outer[:1] if outer and current else []
+        return [*roots, ""]
     if directory not in py_init_dirs:
-        non_pkg_dirs = [r for r in roots if r != ""]
-        if current == directory:
-            # Non-package hierarchy: search outermost non-package root and "".
-            outer = non_pkg_dirs[:1]
-            roots = outer + [""]
-        else:
-            # Non-package subdir inside regular package: outer root then "".
-            roots = non_pkg_dirs[:1] + [""]
-    if "" not in roots:
-        roots.append("")
-    return roots
+        # Non-package hierarchy: outermost non-package root plus repo root.
+        parent = directory
+        chain: list[str] = []
+        while parent:
+            chain.append(parent)
+            parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+        outermost = chain[-1] if chain else ""
+        return [outermost, ""] if outermost else [""]
+    # Regular package files search the parent of the top-level package chain,
+    # then fall back to the repository root (handles both src-layout
+    # `import b.b` and root-anchored `import src.b.b`).
+    return [*([current] if current else []), ""]
 
 
 def _best_module(prefix: str, known: set[str]) -> str | None:
@@ -319,14 +319,22 @@ def _python_init_dirs(
     etc.) keep physical package boundaries; non-pruned trees are also walked.
     """
     root_resolved = repo.resolve()
+
+    def has_local_init(directory: str) -> bool:
+        """Return whether ``directory`` has a non-escaping ``__init__.py``."""
+        init_file = repo / directory / "__init__.py"
+        try:
+            return init_file.is_file() and init_file.resolve().is_relative_to(
+                root_resolved
+            )
+        except OSError:
+            return False
+
     dirs: set[str] = set()
     for rel in selected_files or ():
         directory = posixpath.dirname(rel)
         while True:
-            init_file = repo / directory / "__init__.py"
-            if init_file.is_file() and init_file.resolve().is_relative_to(
-                root_resolved
-            ):
+            if has_local_init(directory):
                 dirs.add(directory)
             parent = posixpath.dirname(directory)
             if parent == directory:
@@ -349,9 +357,8 @@ def _python_init_dirs(
         ]
         if "__init__.py" not in filenames:
             continue
-        init_file = Path(root_str) / "__init__.py"
-        if not init_file.is_file():
-            continue
         parent = Path(root_str).relative_to(repo).as_posix()
-        dirs.add("" if parent == "." else parent)
+        rel_parent = "" if parent == "." else parent
+        if has_local_init(rel_parent):
+            dirs.add(rel_parent)
     return dirs

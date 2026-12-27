@@ -15,7 +15,7 @@ TS_IMPORT = re.compile(r"""(?:from\s+|require\(\s*|import\(\s*)["']([^"']+)["']"
 PY_FROM = re.compile(r"^\s*from\s+(\.*)([\w.]*)\s+import\s+", re.M)
 PY_IMPORT = re.compile(r"^\s*import\s+([\w.]+)", re.M)
 ZIG_IMPORT = re.compile(r"""@import\(\s*"([^"]+)"\s*\)""")
-TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+TS_EXTENSIONS = (".ts", ".tsx", ".js", ".mjs", ".cjs")
 SUPPORTED_LANGUAGES = {"ts", "tsx", "js", "python", "zig"}
 
 

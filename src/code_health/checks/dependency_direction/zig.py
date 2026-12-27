@@ -78,7 +78,13 @@ def _mask_zig_comments(content: str) -> str:
 def _parse_build_zig_modules(root: Path) -> dict[str, str]:
     """Extract custom module name to normalized root source file mappings."""
     build_zig = root / "build.zig"
-    if not build_zig.is_file():
+    root_resolved = root.resolve()
+    try:
+        if not build_zig.is_file() or not build_zig.resolve().is_relative_to(
+            root_resolved
+        ):
+            return {}
+    except OSError:
         return {}
     try:
         raw = build_zig.read_text(encoding="utf-8", errors="replace")
@@ -209,12 +215,14 @@ def _strip_test_blocks(content: str) -> str:
         if next_idx > idx:
             idx = next_idx
             continue
+        after = content[idx + 4] if idx + 4 < length else ""
         open_idx = (
             _match_test_open_brace(content, idx)
             if content.startswith("test", idx)
             and (
                 idx == 0 or not (content[idx - 1].isalnum() or content[idx - 1] in "_.")
             )
+            and not (after.isalnum() or after in "_.")
             else None
         )
         if open_idx is None:

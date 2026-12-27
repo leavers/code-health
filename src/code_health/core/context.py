@@ -245,6 +245,10 @@ class ScanContext:
             if not entry.is_special and entry.rel not in self._git_ignored
         )
 
+    def all_present_files(self) -> list[str]:
+        """Return all non-broken entries (including special paths)."""
+        return sorted(entry.rel for entry in self._entries if not entry.is_broken)
+
     def physical_files(self) -> list[str]:
         """Return non-special non-broken file paths including gitignored ones."""
         return sorted(

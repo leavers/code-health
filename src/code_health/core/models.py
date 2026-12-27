@@ -24,17 +24,6 @@ Category = Literal[
 ]
 
 
-_PACKAGE_CYCLE_RULES = frozenset(
-    {"python-package-cycle", "zig-package-cycle", "typescript-package-cycle"}
-)
-
-
-def _package_cycle_key(blocker: Blocker) -> tuple[int, str]:
-    """Sort package-cycle blockers by cardinality then member label."""
-    label = blocker.message.split(" (", 1)[0]
-    return (label.count(" <-> ") + 1, label)
-
-
 @dataclass(slots=True)
 class Blocker:
     """A unified blocking finding produced by a built-in or custom check."""
@@ -47,6 +36,7 @@ class Blocker:
     unit: str | None = None
     value: int | float | None = None
     limit: int | float | None = None
+    cycle_order: tuple[int, tuple[str, ...]] | None = None
 
     def sort_key(self) -> tuple[str, int, int, str, str, str]:
         """Return a deterministic sort key across serial and parallel runs."""
@@ -114,17 +104,19 @@ class CheckResult:
     def sorted_blockers(self) -> list[Blocker]:
         """Return blockers sorted deterministically.
 
-        Non-package blockers sort by location; package-cycle blockers sort by
-        ``(cycle-set cardinality, sorted package label)`` across languages.
+        Blockers with an explicit ``cycle_order`` sort after regular blockers
+        by ``(cycle-set cardinality, sorted package names)`` across languages;
+        all other blockers keep their standard ``sort_key()`` order.
         """
-        pkg_rules = _PACKAGE_CYCLE_RULES
-        non_pkg = sorted(
-            (b for b in self.blockers if b.rule not in pkg_rules),
+        regular = sorted(
+            (b for b in self.blockers if b.cycle_order is None),
             key=lambda item: item.sort_key(),
         )
-        pkg = [b for b in self.blockers if b.rule in pkg_rules]
-        pkg.sort(key=_package_cycle_key)
-        return non_pkg + pkg
+        ordered_cycles = sorted(
+            (b for b in self.blockers if b.cycle_order is not None),
+            key=lambda item: item.cycle_order or (0, ()),
+        )
+        return regular + ordered_cycles
 
     def to_dict(self) -> dict[str, object]:
         """Return the JSON-compatible form."""
