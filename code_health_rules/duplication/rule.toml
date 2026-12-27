@@ -1,0 +1,3 @@
+id = "duplication"
+api-version = 1
+description = "Duplicated-block checks across selected source files"

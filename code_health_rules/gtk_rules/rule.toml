@@ -1,0 +1,3 @@
+id = "gtk-rules"
+api-version = 1
+description = "GTK/GObject component architecture and Blueprint checks"

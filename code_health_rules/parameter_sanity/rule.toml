@@ -1,0 +1,3 @@
+id = "parameter-sanity"
+api-version = 1
+description = "Conservative checks for positional parameter and default-value design"

@@ -1,0 +1,42 @@
+[project]
+name = "code-health-rules"
+version = "0.1.0"
+description = "Personal rule pack for code-health"
+requires-python = ">=3.15, <3.16"
+dependencies = ["tree-sitter-language-pack==1.25.2"]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff", "ty"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+include = ["pyproject.toml", "code_health_rules/**/*.py", "tests/**/*.py"]
+
+[tool.ruff.lint]
+select = ["I", "F", "E", "ANN001", "ANN002", "ANN003"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["ANN001", "ANN002", "ANN003"]
+
+[tool.tombi.files]
+include = ["pyproject.toml", ".code-health.toml", "code_health_rules/*/rule.toml"]
+
+[tool.tombi.format.rules]
+indent-style = "space"
+line-width = 88
+indent-width = 2
+
+[tool.tombi.schema]
+enabled = false
+
+[tool.ty.src]
+exclude = ["tests", ".code-health"]
+
+[tool.ty.environment]
+python = ".venv"
+
+[tool.uv]
+package = false

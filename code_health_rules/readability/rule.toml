@@ -1,0 +1,3 @@
+id = "readability"
+api-version = 1
+description = "Readability limits for files, functions, and control-flow scopes"

@@ -1,0 +1,3 @@
+id = "document-quality"
+api-version = 1
+description = "Markdown documentation size and broken-link checks"

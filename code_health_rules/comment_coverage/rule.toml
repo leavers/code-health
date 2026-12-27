@@ -1,0 +1,3 @@
+id = "comment-coverage"
+api-version = 1
+description = "Documentation-comment coverage for all selected declarations"

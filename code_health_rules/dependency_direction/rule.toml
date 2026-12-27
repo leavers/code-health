@@ -1,0 +1,3 @@
+id = "dependency-direction"
+api-version = 1
+description = "Detect file-level and package-level import dependency cycles"
