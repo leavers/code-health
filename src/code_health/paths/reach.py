@@ -207,10 +207,20 @@ class _TaskBuilder:
         return BfsTask(tuple(self.nfas), tuple(self.init_masks))
 
 
-def _chain_alive_fn(
-    chain: _FoldedChain | None,
-) -> Callable[[tuple[int, ...]], bool] | None:
-    """Return a mask liveness check when ``chain`` needs a positive NFA match."""
+def _chain_irrevocable_pos(chain: _FoldedChain) -> tuple[int, ...]:
+    """Return NFA indices after the last negation that force ``chain`` True."""
+    idxs: list[int] = []
+    for pats in reversed(chain.layers):
+        for nfa_idx, inc in reversed(pats):
+            if not inc:
+                return tuple(idxs)
+            if nfa_idx != _ALWAYS_MATCH:
+                idxs.append(nfa_idx)
+    return tuple(idxs)
+
+
+def _alive_pos_idxs(chain: _FoldedChain | None) -> tuple[int, ...] | None:
+    """Return positive include NFA indices, or None when always potentially live."""
     if chain is None or chain.initial:
         return None
     pos_idxs: list[int] = []
@@ -221,9 +231,34 @@ def _chain_alive_fn(
             if nfa_idx == _ALWAYS_MATCH:
                 return None
             pos_idxs.append(nfa_idx)
-    indices = tuple(pos_idxs)
-    # NFA state 0 is strictly absorbing, so all positive masks at 0 means dead.
-    return lambda masks: any(masks[idx] for idx in indices)
+    return tuple(pos_idxs)
+
+
+def _chain_alive_fn(
+    chain: _FoldedChain | None,
+    active_excs: tuple[_FoldedChain, ...] = (),
+    nfas: tuple[CompiledNfa, ...] = (),
+) -> Callable[[tuple[int, ...]], bool] | None:
+    """Return a mask liveness check for include reachability and exclude kills."""
+    inc_idxs = _alive_pos_idxs(chain)
+    kills = tuple(
+        {
+            idx: nfas[idx].tail_loop_bit
+            for exc in active_excs
+            for idx in _chain_irrevocable_pos(exc)
+        }.items()
+    )
+    if inc_idxs is None and not kills:
+        return None
+    if inc_idxs is not None and not kills:
+        # NFA state 0 is strictly absorbing, so all positive masks at 0 means dead.
+        return lambda masks: any(masks[idx] for idx in inc_idxs)
+    if inc_idxs is None:
+        return lambda masks: not any(masks[idx] == bit for idx, bit in kills)
+    return lambda masks: (
+        any(masks[idx] for idx in inc_idxs)
+        and not any(masks[idx] == bit for idx, bit in kills)
+    )
 
 
 def _eval_single_chain(builder: _TaskBuilder, chain: _FoldedChain) -> bool:
@@ -383,7 +418,10 @@ def _cannot_reach_cached(
         if check_inc.has_pos_inc
         else (common_inc if common_inc.has_pos_inc else None)
     )
-    return not task.exists_descendant(predicate, _chain_alive_fn(active_inc))
+    active_excs = (check_exc,) if check_inc.has_pos_inc else (check_exc, common_exc)
+    return not task.exists_descendant(
+        predicate, _chain_alive_fn(active_inc, active_excs, task.nfas)
+    )
 
 
 def check_cannot_reach_subtree(

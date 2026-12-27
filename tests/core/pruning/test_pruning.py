@@ -358,6 +358,18 @@ def test_mixed_positive_and_negated_includes_do_not_keep_excluded_symlink_alive(
             ('[common]\nincludes = ["*.py", "!**/*.py"]\n', None),
             id="equivalent-regex-negation-cancels-positive",
         ),
+        pytest.param(
+            ('[common]\nincludes = ["sub/a/external/dist/foo"]\n', None),
+            id="default-exclude-dist-prunes-targeted-include",
+        ),
+        pytest.param(
+            ('[common]\nincludes = ["sub/a/external/pnpm-lock.yaml"]\n', None),
+            id="default-exclude-pnpm-lock-prunes-targeted-include",
+        ),
+        pytest.param(
+            ('[common]\nincludes = ["sub/a/external/node_modules/foo"]\n', None),
+            id="default-exclude-node-modules-prunes-targeted-include",
+        ),
     ],
 )
 def test_unreadable_external_symlink_is_not_descended(
