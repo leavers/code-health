@@ -569,3 +569,93 @@ def test_special_symlink_reinclude_file_under_excluded_dir_not_pruned(
     cfg = load_config(repo)
     ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
     assert "sub/a/external/sub.py" in ctx.files_for("dependency-direction")
+
+
+def test_nested_anchored_include_reaches_descendant_via_leading_slash(
+    tmp_path: Path,
+) -> None:
+    """P1-01: `/a/**/*.py` in sub layer must not become `sub//a/**` when pruning."""
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["sub/a/main.py"]\n', encoding="utf-8"
+    )
+    (repo / "sub" / ".code-health.toml").write_text(
+        '[dependency-direction]\nincludes = ["/a/**/*.py"]\n', encoding="utf-8"
+    )
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    assert ctx.files_for("dependency-direction") == [
+        "sub/a/external/sub.py",
+        "sub/a/main.py",
+    ]
+
+
+def test_sibling_config_common_includes_do_not_prune_internal_symlink(
+    tmp_path: Path,
+) -> None:
+    """P1-02: `sub/.code-health.toml` common.includes must not prune `alias` at root."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[common]\nincludes = ["a/**/*.py"]\n', encoding="utf-8"
+    )
+    from code_health.core.config import load_config
+
+    cfg = load_config(tmp_path)
+    ctx = load_scan_context(
+        tmp_path, cfg, detect_git_environment(tmp_path, no_gitignore=False)
+    )
+    assert ctx.files_for("dependency-direction") == ["alias/ok.py", "real/ok.py"]
+
+
+def test_root_only_negated_common_includes_do_not_prune_internal_symlink(
+    tmp_path: Path,
+) -> None:
+    """P1-02b: `[common] includes = ["!legacy/**"]` has no positive includes."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["!legacy/**"]\n', encoding="utf-8"
+    )
+    from code_health.core.config import load_config
+
+    cfg = load_config(tmp_path)
+    ctx = load_scan_context(
+        tmp_path, cfg, detect_git_environment(tmp_path, no_gitignore=False)
+    )
+    assert ctx.files_for("dependency-direction") == ["alias/ok.py", "real/ok.py"]
+
+
+def test_unrelated_negated_exclude_still_prunes_excluded_external_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-03: `!sub/a/keep.py` cannot re-include anything inside `sub/a/external`."""
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["sub/a/**/*.py"]\n'
+        'excludes = ["sub/a/external/", "!sub/a/keep.py"]\n',
+        encoding="utf-8",
+    )
+    assert _assert_external_symlink_not_descended(
+        repo, monkeypatch, "sub/a/external"
+    ) == ["sub/a/main.py"]
+
+
+def test_single_star_include_does_not_prune_excluded_external_symlink_descend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-04: `sub/a/*.py` cannot match `sub/a/external/sub.py` across `/`."""
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(
+        '[common]\nexcludes = ["sub/a/external/"]\n'
+        '[dependency-direction]\nincludes = ["sub/a/*.py"]\n',
+        encoding="utf-8",
+    )
+    assert _assert_external_symlink_not_descended(
+        repo, monkeypatch, "sub/a/external"
+    ) == ["sub/a/main.py"]

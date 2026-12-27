@@ -18,6 +18,11 @@ from code_health.paths.ignore import (
     dir_ignored_by_pathspec,
     pathspec_ignored_set,
 )
+from code_health.paths.reach import (
+    chain_has_positive_includes,
+    chain_reaches_dir,
+    negated_exclude_reaches_dir,
+)
 from code_health.preflight import GitEnvironment, detect_git_environment
 
 
@@ -385,66 +390,6 @@ _PruneRules = tuple[
 ]
 
 
-def _chain_inc_reaches(rel: str, chain: tuple[_LayerRules, ...]) -> bool:
-    """Conservatively decide whether positive `includes` can match inside `rel`.
-
-    Uses literal path prefixes relative to each layer's directory rather than
-    synthetic probe filenames (which miss literal deep paths and non-.py globs).
-    """
-    for layer in chain:
-        if layer.inc is None:
-            continue
-        for pat in layer.inc.patterns:
-            if not pat.include or not pat.pattern:
-                continue
-            full = f"{layer.base}/{pat.pattern}" if layer.base else pat.pattern
-            if _pattern_reaches_inside(full, rel):
-                return True
-    return False
-
-
-def _pattern_reaches_inside(pattern: str, rel: str) -> bool:
-    """Return True if gitignore `pattern` can match any descendant of `rel/`."""
-    stripped = pattern.lstrip("/")
-    if not stripped:
-        return False
-    prefix = f"{rel}/"
-    anchored = pattern.startswith("/") or "/" in stripped.rstrip("/")
-    if not anchored:
-        # Unanchored glob without slash (e.g. `*.zig`) matches at any depth.
-        return True
-    lit = _literal_prefix(stripped)
-    if not lit:
-        return True
-    lit_norm = lit.rstrip("/")
-    if not lit_norm:
-        return True
-    return (
-        rel == lit_norm
-        or rel.startswith(f"{lit_norm}/")
-        or lit.startswith(prefix)
-        or rel.startswith(lit)
-    )
-
-
-def _literal_prefix(cleaned: str) -> str:
-    """Return leading non-wildcard characters of a gitignore pattern."""
-    cut = min(
-        (idx for ch in ("*", "?", "[") if (idx := cleaned.find(ch)) != -1),
-        default=len(cleaned),
-    )
-    return cleaned[:cut]
-
-
-def _chain_has_negated(chain: tuple[_LayerRules, ...], kind: str) -> bool:
-    """Return whether a rule chain contains `!` negated include/exclude patterns."""
-    for layer in chain:
-        spec = layer.inc if kind == "inc" else layer.exc
-        if spec is not None and any(p.include is False for p in spec.patterns):
-            return True
-    return False
-
-
 def _chain_dir_excluded(rel: str, chain: tuple[_LayerRules, ...]) -> bool:
     """Apply layer excludes along root-to-leaf chain (`!` re-includes dir)."""
     excluded = False
@@ -471,8 +416,9 @@ def _dir_excluded_for_all(rel: str, special: bool, prune_rules: _PruneRules) -> 
 
     Conservatively mirrors `ScanContext._is_selected` precedence (tier 1 check
     excludes > tier 2 check includes > tier 3 common excludes > tier 4 common
-    includes > default non-special only). Uses `!` negation guards and literal
-    prefixes so pruning never drops reachable files.
+    includes > default non-special only). Ancestor-scoped chains keep sibling
+    configs from pruning internal symlinks, and `!` / glob segment checks keep
+    pruning sound.
     """
     return all(
         _check_cannot_reach(
@@ -495,20 +441,40 @@ def _check_cannot_reach(
 ) -> bool:
     """Return True when one check cannot select any descendant of `rel`."""
     (exc_chain, inc_chain), common_exc_chain, common_inc_chain = prune
-    if _chain_dir_excluded(rel, exc_chain) and not _chain_has_negated(exc_chain, "exc"):
-        return True
-    if any(layer.inc is not None for layer in inc_chain):
-        # Tier 2 includes decide alone and override tiers 3/4 (common rules).
-        return not (
-            _chain_inc_reaches(rel, inc_chain) or _chain_has_negated(inc_chain, "inc")
-        )
-    if _chain_dir_excluded(rel, common_exc_chain) and not _chain_has_negated(
-        common_exc_chain, "exc"
+    # Only config layers governing `rel` itself can govern files under `rel`;
+    # deeper sibling configs (e.g. `sub/...` when pruning `alias`) never apply.
+    exc_pairs = _chain_for_dir(exc_chain, rel)
+    inc_pairs = _chain_for_dir(inc_chain, rel)
+    common_exc_pairs = _chain_for_dir(common_exc_chain, rel)
+    common_inc_pairs = _chain_for_dir(common_inc_chain, rel)
+
+    if _chain_dir_excluded(rel, exc_chain) and not negated_exclude_reaches_dir(
+        exc_pairs, rel
     ):
         return True
-    if any(layer.inc is not None for layer in common_inc_chain):
-        return not _chain_inc_reaches(rel, common_inc_chain)
+    if chain_has_positive_includes(inc_pairs):
+        # Tier 2 includes decide alone and override tiers 3/4 (common rules).
+        return not chain_reaches_dir(inc_pairs, rel)
+    if _chain_dir_excluded(rel, common_exc_chain) and not negated_exclude_reaches_dir(
+        common_exc_pairs, rel
+    ):
+        return True
+    if chain_has_positive_includes(common_inc_pairs):
+        return not chain_reaches_dir(common_inc_pairs, rel)
     return special
+
+
+def _chain_for_dir(
+    chain: tuple[_LayerRules, ...], rel: str
+) -> tuple[tuple[str, PathSpec | None], ...]:
+    """Return `(base, spec)` pairs of layers governing `rel` (both inc and exc)."""
+    pairs: list[tuple[str, PathSpec | None]] = []
+    for layer in chain:
+        if _layer_rel(rel, layer.base) is not None:
+            pairs.append(
+                (layer.base, layer.inc if layer.inc is not None else layer.exc)
+            )
+    return tuple(pairs)
 
 
 def _descend_dir(
