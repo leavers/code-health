@@ -18,6 +18,7 @@ from code_health.core.config import (
 )
 from code_health.core.context import load_scan_context
 from code_health.core.errors import ConfigError
+from code_health.rules import Options
 
 
 @dataclass(slots=True)
@@ -548,3 +549,219 @@ def test_default_rule_merge_concatenates_patterns_and_overrides_scalars(
     assert ctx.section_for("alpha-rule", "top.py").limit == 10
     assert ctx.section_for("alpha-rule", "sub/f.py").limit == 3
     assert ctx.section_for("alpha-rule", "sub/f.py").includes == ["a/**", "b/**"]
+
+
+@dataclass(slots=True, kw_only=True)
+class RequiredSub:
+    """Nested dataclass with a required field."""
+
+    host: str
+    port: int = 8080
+
+
+@dataclass(slots=True, kw_only=True)
+class RequiredSettings(Options):
+    """Settings with required scalar, mutable, and nested fields."""
+
+    threshold: int
+    targets: list[str]
+    sub: RequiredSub
+    note: str = "default"
+
+    def validate(self) -> None:
+        if self.threshold < 1:
+            raise ConfigError("threshold must be positive")
+
+
+@dataclass(slots=True, kw_only=True)
+class RequiredEnabledSettings:
+    """Settings where even enabled has no default."""
+
+    enabled: bool
+    threshold: int
+
+
+def test_nested_only_rule_with_required_fields_and_optional_defaults(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[sample-rule]\n"
+        "threshold = 7\n"
+        'targets = ["a.py"]\n'
+        'note = "sub"\n'
+        'includes = ["sub/**"]\n'
+        'excludes = ["sub/skip/**"]\n'
+        "[sample-rule.sub]\n"
+        'host = "example.com"\n'
+        "port = 9000\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(tmp_path, {"sample-rule": RequiredSettings})
+    merged = config.sections["sample-rule"]
+    assert merged.enabled is True
+    assert merged.threshold == 7
+    assert merged.targets == ["a.py"]
+    assert merged.sub == RequiredSub(host="example.com", port=9000)
+    assert merged.note == "sub"
+    assert merged.includes == ["sub/**"]
+    assert merged.excludes == ["sub/skip/**"]
+
+    ctx = load_scan_context(tmp_path, config)
+    root_sec = ctx.section_for("sample-rule", "root.py")
+    assert root_sec.enabled is False
+    assert root_sec.threshold == 7
+    assert root_sec.targets == ["a.py"]
+    assert root_sec.sub == RequiredSub(host="example.com", port=9000)
+    assert root_sec.note == "default"
+    assert root_sec.includes == []
+    assert root_sec.excludes == []
+
+    # Disabled placeholder copies required mutable fields deeply.
+    root_sec.targets.append("mutated.py")
+    root_sec.sub.host = "mutated.local"
+    assert merged.targets == ["a.py"]
+    assert merged.sub.host == "example.com"
+
+    sub_sec = ctx.section_for("sample-rule", "sub/file.py")
+    assert sub_sec.enabled is True
+    assert sub_sec.threshold == 7
+    assert sub_sec.targets == ["a.py"]
+    assert sub_sec.sub == RequiredSub(host="example.com", port=9000)
+    assert sub_sec.note == "sub"
+    assert sub_sec.includes == ["sub/**"]
+    assert sub_sec.excludes == ["sub/skip/**"]
+
+
+def test_nested_only_required_rule_multiple_siblings_do_not_leak(
+    tmp_path: Path,
+) -> None:
+    for name in ("a", "b", "c"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "a" / ".code-health.toml").write_text(
+        "[sample-rule]\n"
+        "threshold = 7\n"
+        'targets = ["a.py"]\n'
+        'note = "from-a"\n'
+        'includes = ["a/**"]\n'
+        'excludes = ["a/skip/**"]\n'
+        "[sample-rule.sub]\n"
+        'host = "a.local"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "b" / ".code-health.toml").write_text(
+        "[sample-rule]\n"
+        "threshold = 9\n"
+        'targets = ["b.py"]\n'
+        'note = "from-b"\n'
+        'includes = ["b/**"]\n'
+        'excludes = ["b/skip/**"]\n'
+        "[sample-rule.sub]\n"
+        'host = "b.local"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "c" / ".code-health.toml").write_text(
+        "[alpha-rule]\nlimit = 2\n", encoding="utf-8"
+    )
+
+    options = {"sample-rule": RequiredSettings, "alpha-rule": SimpleSettings}
+    config = load_config(tmp_path, options)
+    ctx = load_scan_context(tmp_path, config)
+
+    for rel in ("root.py", "c/file.py"):
+        disabled = ctx.section_for("sample-rule", rel)
+        assert disabled.enabled is False
+        assert disabled.note == "default"
+        assert disabled.includes == []
+        assert disabled.excludes == []
+
+    sec_a = ctx.section_for("sample-rule", "a/file.py")
+    assert sec_a.enabled is True
+    assert sec_a.threshold == 7
+    assert sec_a.targets == ["a.py"]
+    assert sec_a.note == "from-a"
+    assert sec_a.includes == ["a/**"]
+    assert sec_a.excludes == ["a/skip/**"]
+    assert sec_a.sub == RequiredSub(host="a.local", port=8080)
+
+    sec_b = ctx.section_for("sample-rule", "b/file.py")
+    assert sec_b.enabled is True
+    assert sec_b.threshold == 9
+    assert sec_b.targets == ["b.py"]
+    assert sec_b.note == "from-b"
+    assert sec_b.includes == ["b/**"]
+    assert sec_b.excludes == ["b/skip/**"]
+    assert sec_b.sub == RequiredSub(host="b.local", port=8080)
+
+
+def test_missing_required_setting_raises_config_error_with_key_name(
+    tmp_path: Path,
+) -> None:
+    options = {"sample-rule": RequiredSettings}
+    with pytest.raises(ConfigError, match=r"config\.sample-rule\.threshold"):
+        parse_config({"sample-rule": {}}, options)
+    with pytest.raises(ConfigError, match=r"config\.sample-rule\.sub"):
+        parse_config({"sample-rule": {"threshold": 7, "targets": ["x"]}}, options)
+    with pytest.raises(ConfigError, match=r"config\.sample-rule\.sub\.host"):
+        parse_config(
+            {
+                "sample-rule": {
+                    "threshold": 7,
+                    "targets": ["x"],
+                    "sub": {"port": 9000},
+                }
+            },
+            options,
+        )
+
+    # Declaring a rule without required fields must fail even if a sibling sets them.
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / ".code-health.toml").write_text(
+        "[sample-rule]\n"
+        "threshold = 7\n"
+        'targets = ["x"]\n'
+        "[sample-rule.sub]\n"
+        'host = "ok.local"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[sample-rule]\nenabled = false\n", encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match=r"config\.sample-rule\.threshold"):
+        load_config(tmp_path, options)
+
+    # Missing required nested dataclass key fails fast with dotted key path.
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[sample-rule]\nthreshold = 7\ntargets = ["x"]\n[sample-rule.sub]\nport = 80\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=r"config\.sample-rule\.sub\.host"):
+        load_config(tmp_path, options)
+
+    # Child layer inheriting required fields from parent layer succeeds.
+    (tmp_path / "other" / "child").mkdir()
+    (tmp_path / "other" / "child" / ".code-health.toml").write_text(
+        '[sample-rule]\nnote = "child"\n', encoding="utf-8"
+    )
+    (tmp_path / "sub" / ".code-health.toml").unlink()
+    loaded = load_config(tmp_path, options)
+    ctx = load_scan_context(tmp_path, loaded)
+    assert ctx.section_for("sample-rule", "other/child/f.py").note == "child"
+    assert ctx.section_for("sample-rule", "other/child/f.py").threshold == 7
+
+
+def test_required_enabled_field_stays_false_on_disabled_placeholder(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[sample-rule]\nenabled = true\nthreshold = 5\n", encoding="utf-8"
+    )
+    config = load_config(tmp_path, {"sample-rule": RequiredEnabledSettings})
+    ctx = load_scan_context(tmp_path, config)
+    assert ctx.section_for("sample-rule", "root.py").enabled is False
+    assert ctx.section_for("sample-rule", "root.py").threshold == 5
+    assert ctx.section_for("sample-rule", "sub/a.py").enabled is True
+    assert ctx.section_for("sample-rule", "sub/a.py").threshold == 5

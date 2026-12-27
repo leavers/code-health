@@ -18,6 +18,7 @@ class PreflightRequest:
     requested: tuple[str, ...] = ()
     allow_rules: bool = False
     no_gitignore: bool = False
+    disabled: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,13 @@ def run_preflight(
     """Run centralized preflight validation before importing or executing rules."""
     req = request or PreflightRequest()
     selected = resolve_selected_rules(configured, manifests, req.requested)
+
+    if req.requested:
+        for name in selected:
+            if name in req.disabled:
+                raise UsageError(f"rule {name} is disabled")
+    else:
+        selected = tuple(name for name in selected if name not in req.disabled)
 
     if selected and not req.allow_rules:
         joined = ", ".join(selected)

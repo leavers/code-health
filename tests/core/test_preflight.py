@@ -67,14 +67,45 @@ def test_resolve_selected_rules_rejects_unknown_unconfigured_and_empty(
 
 
 def test_run_preflight_requires_allow_rules_flag(tmp_path: Path) -> None:
-    manifests = {"alpha": _manifest("alpha", tmp_path)}
+    manifests = {
+        "alpha": _manifest("alpha", tmp_path),
+        "beta": _manifest("beta", tmp_path),
+    }
 
-    with pytest.raises(UsageError, match="--allow-rules"):
+    with pytest.raises(UsageError, match=r"rules \(alpha\) require --allow-rules"):
         run_preflight(
             tmp_path,
-            ("alpha",),
+            ("alpha", "beta"),
             manifests,
-            PreflightRequest(no_gitignore=True),
+            PreflightRequest(no_gitignore=True, disabled=frozenset({"beta"})),
+        )
+
+    all_disabled = run_preflight(
+        tmp_path,
+        ("beta",),
+        manifests,
+        PreflightRequest(no_gitignore=True, disabled=frozenset({"beta"})),
+    )
+    assert all_disabled.selected == ()
+
+    with pytest.raises(UsageError, match="rule beta is disabled"):
+        run_preflight(
+            tmp_path,
+            ("alpha", "beta"),
+            manifests,
+            PreflightRequest(
+                requested=("beta",),
+                no_gitignore=True,
+                disabled=frozenset({"beta"}),
+            ),
+        )
+
+    with pytest.raises(UsageError, match="unknown rule missing"):
+        run_preflight(
+            tmp_path,
+            ("beta", "missing"),
+            manifests,
+            PreflightRequest(no_gitignore=True, disabled=frozenset({"beta"})),
         )
 
     state = run_preflight(

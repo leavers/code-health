@@ -6,7 +6,7 @@ import copy
 import re
 import tomllib
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import MISSING, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
@@ -176,20 +176,29 @@ def _coerce_scalar(value: Any, expected: Any, path: str) -> Any:
     raise ConfigError(f"{path} has an unsupported type")
 
 
+def _is_required_field(item: Any) -> bool:
+    """Return whether a dataclass field must be supplied at construction."""
+    return item.init and item.default is MISSING and item.default_factory is MISSING
+
+
 def _build(cls: type[Any], data: Any, path: str) -> Any:
-    """Build a dataclass from a table while rejecting unknown keys."""
+    """Build a dataclass from a table while rejecting unknown or missing keys."""
     if not isinstance(data, dict):
         raise ConfigError(f"{path} must be a table")
     hints = get_type_hints(cls)
-    known = {item.name for item in fields(cls)}
+    all_fields = fields(cls)
+    known = {item.name for item in all_fields}
     for key in data:
         if key not in known:
             raise ConfigError(f"unknown configuration key {path}.{key}")
     values = {
         item.name: _coerce(data[item.name], hints[item.name], f"{path}.{item.name}")
-        for item in fields(cls)
+        for item in all_fields
         if item.name in data and item.name in known
     }
+    for item in all_fields:
+        if item.name not in values and _is_required_field(item):
+            raise ConfigError(f"missing required configuration key {path}.{item.name}")
     return cls(**values)
 
 
@@ -238,13 +247,18 @@ def _build_rule_section(name: str, cls: type[Any], raw_section: Any) -> Any:
     return obj
 
 
-def _disabled_section(name: str, cls: type[Any]) -> Any:
+def _disabled_section(name: str, cls: type[Any], merged_section: Any) -> Any:
     """Build a disabled placeholder for a nested-only rule outside its subtree."""
     _require_dataclass_options(name, cls)
-    field_names = {item.name for item in fields(cls)}
-    if "enabled" in field_names:
-        return cls(enabled=False)
-    return cls()
+    values: dict[str, Any] = {}
+    for item in fields(cls):
+        if not item.init:
+            continue
+        if item.name == "enabled":
+            values["enabled"] = False
+        elif _is_required_field(item):
+            values[item.name] = copy.deepcopy(getattr(merged_section, item.name))
+    return cls(**values)
 
 
 def _normalize_document(
@@ -515,14 +529,15 @@ def _layer_with_rules(
     base: str,
     raw_by_base: dict[str, dict[str, Any]],
     options: Mapping[str, type[Any]],
-    order: list[str],
+    merged_sections: Mapping[str, Any],
 ) -> Config:
     """Build one layer's ancestor-chain Config and attach its own rules."""
     raw_layer = _chain_raw_for(base, raw_by_base, options)
+    order = list(merged_sections)
     cfg = _build_config_from_raw(raw_layer, options, order)
-    for name in order:
+    for name, merged_section in merged_sections.items():
         if name not in cfg.sections:
-            cfg.sections[name] = _disabled_section(name, options[name])
+            cfg.sections[name] = _disabled_section(name, options[name], merged_section)
     cfg.sections = {name: cfg.sections[name] for name in order}
     cfg.layer_rules = _raw_rules(raw_by_base.get(base, {}))
     if base == "":
@@ -577,14 +592,16 @@ def load_config_from_documents(
     for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
         merged_raw = _merge_layer(merged_raw, raw_by_base[base], registry)
 
+    config = _build_config_from_raw(merged_raw, registry, order)
     layers: list[tuple[str, Config]] = [
-        ("", _layer_with_rules("", raw_by_base, registry, order))
+        ("", _layer_with_rules("", raw_by_base, registry, config.sections))
     ]
     for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
         if base:
-            layers.append((base, _layer_with_rules(base, raw_by_base, registry, order)))
+            layers.append(
+                (base, _layer_with_rules(base, raw_by_base, registry, config.sections))
+            )
 
-    config = _build_config_from_raw(merged_raw, registry, order)
     _resolve_top_enabled(config, layers)
     config.layers = layers
     config.layer_rules = dict(layers[0][1].layer_rules)

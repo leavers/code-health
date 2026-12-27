@@ -502,6 +502,12 @@ def test_globally_disabled_rules_skip_import_and_reject_explicit(
         "[off-rule]\nlimit = 2\n\n[nested-off]\nenabled = false\n", encoding="utf-8"
     )
 
+    assert main(["check", str(tmp_path), "--no-gitignore"]) == 2
+    auth_err = capsys.readouterr().err
+    assert "ok-rule" in auth_err
+    assert "off-rule" not in auth_err
+    assert "nested-off" not in auth_err
+
     assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 0
     assert not off_sentinel.exists()
     assert not nested_sentinel.exists()
@@ -581,6 +587,8 @@ def test_all_disabled_validates_common_and_reads_config_once(
     )
     assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 2
     assert "non-empty" in capsys.readouterr().err
+    assert main(["check", str(tmp_path), "--no-gitignore"]) == 2
+    assert "non-empty" in capsys.readouterr().err
     assert not sentinel.exists()
 
     cfg.write_text("[off-rule]\nenabled = false\n", encoding="utf-8")
@@ -595,5 +603,8 @@ def test_all_disabled_validates_common_and_reads_config_once(
 
     monkeypatch.setattr(config_mod, "_read_toml_file", counting_read)
     assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 0
+    assert calls == [cfg.resolve()]
+    calls.clear()
+    assert main(["check", str(tmp_path), "--no-gitignore"]) == 0
     assert calls == [cfg.resolve()]
     assert not sentinel.exists()

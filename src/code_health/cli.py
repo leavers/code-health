@@ -296,16 +296,13 @@ def run(options: Options) -> int:
             requested=tuple(options.checks),
             allow_rules=options.allow_rules,
             no_gitignore=options.no_gitignore,
+            disabled=disabled_rule_names(documents),
         ),
     )
     explicit = bool(options.checks)
-    disabled = disabled_rule_names(documents)
-    candidates = _select_names(
-        preflight.selected, lambda name: name not in disabled, explicit
-    )
-    rule_classes, config = _load_rules_and_config(target, documents, candidates)
+    rule_classes, config = _load_rules_and_config(target, documents, preflight.selected)
     active = _select_names(
-        candidates, lambda name: bool(config.sections[name].enabled), explicit
+        preflight.selected, lambda name: bool(config.sections[name].enabled), explicit
     )
     extra_errors = [preflight.git_env.error] if preflight.git_env.error else []
     if not active:
