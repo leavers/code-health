@@ -934,3 +934,115 @@ def test_unreadable_external_symlink_is_not_descended(
     # and traversal must never raise PermissionError (exit 4) on it.
     expected_sub_a = ["sub/a/main.py"] if "excludes" in root_toml or sub_toml else []
     assert [p for p in files if p.startswith("sub/a/")] == expected_sub_a
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                '[common]\nincludes = ["/", "!_*"]\n',
+                None,
+                True,
+                True,
+            ),
+            id="bang-underscore-star-does-not-cover-subtree",
+        ),
+        pytest.param(
+            (
+                '[common]\nincludes = ["/", "!sub/a/*_*"]\n',
+                None,
+                True,
+                True,
+            ),
+            id="wildcard-underscore-negation-does-not-cover-subtree",
+        ),
+        pytest.param(
+            ('[common]\nincludes = ["sub/*/external[!x]*.py"]\n', None, True, True),
+            id="wildcard-segment-before-slash-eating-class",
+        ),
+        pytest.param(
+            ('[common]\nincludes = ["external[!x]*/main.py"]\n', None, False, True),
+            id="leading-segment-slash-eating-class",
+        ),
+        pytest.param(
+            (
+                '[common]\nincludes = ["sub/a/external/*.py"]\n'
+                'excludes = ["!sub/a/external/**"]\n',
+                None,
+                True,
+                True,
+            ),
+            id="negated-exclude-allows-pruning-includes",
+        ),
+        pytest.param(
+            (
+                '[common]\nincludes = ["*.py"]\nexcludes = ["**/*.py"]\n',
+                None,
+                False,
+                False,
+            ),
+            id="equivalent-include-exclude-cancels-and-prunes",
+        ),
+        pytest.param(
+            (
+                '[common]\nincludes = ["*.py"]\n'
+                'excludes = ["**/*.py", "!sub/a/external/sub.py"]\n',
+                None,
+                True,
+                True,
+            ),
+            id="negated-exclude-keeps-includes-alive",
+        ),
+    ],
+)
+def test_r13_pruning_safety_and_precision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str | None, bool, bool],
+) -> None:
+    """Verify (no false prune, prunes correctly where provable) for r13 findings."""
+    root_toml, sub_toml, must_select_sub_py, must_descend = case
+    repo, outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(root_toml, encoding="utf-8")
+    if sub_toml is not None:
+        (repo / "sub" / ".code-health.toml").write_text(sub_toml, encoding="utf-8")
+
+    from code_health.core.config import load_config
+
+    for section in ("common", "dependency-direction"):
+        cfg_path = repo / ".code-health.toml"
+        cfg_path.write_text(
+            root_toml.replace("[common]", f"[{section}]"), encoding="utf-8"
+        )
+        cfg = load_config(repo)
+        ctx = load_scan_context(
+            repo, cfg, detect_git_environment(repo, no_gitignore=False)
+        )
+        selected = ctx.files_for("dependency-direction")
+        assert ("sub/a/external/sub.py" in selected) == must_select_sub_py
+
+        if must_descend:
+            # Remove guards: load_scan_context must succeed descending normally.
+            continue
+
+        files = _assert_external_symlink_not_descended(
+            repo, monkeypatch, "sub/a/external"
+        )
+        assert "sub/a/external/sub.py" not in files
+
+
+def test_non_symlink_git_dir_pruned_and_config_file_not_selected(
+    tmp_path: Path,
+) -> None:
+    """`.git` dir is pruned before descending when no include targets it."""
+    repo = tmp_path / "repo"
+    (repo / ".git" / "hooks").mkdir(parents=True)
+    (repo / ".git" / "hooks" / "pre-commit").write_text("x", encoding="utf-8")
+    (repo / "main.py").write_text("x = 1\n", encoding="utf-8")
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=True))
+    assert ctx.files_for("dependency-direction") == ["main.py"]
+    assert all(not p.startswith(".git/") for p in ctx.all_present_files())

@@ -11,11 +11,24 @@ from pathspec.patterns.gitignore.base import _GitIgnoreBasePattern
 
 
 class _SegPattern(TypedDict):
-    """One segment's compiled glob regex and its source text."""
+    """One segment's compiled glob regex, source text, and slash-eating flags."""
 
     regex: re.Pattern[str] | None
     source: str
     is_double_star: bool
+    is_globstar: bool
+    # True only when this segment's pathspec regex can consume `/` (a negated
+    # character class like `[^x]` where `/` itself is not negated).
+    eats_slash: bool
+
+
+_GLOBSTAR_SEG: _SegPattern = {
+    "regex": None,
+    "source": "**",
+    "is_double_star": True,
+    "is_globstar": True,
+    "eats_slash": True,
+}
 
 
 @lru_cache(maxsize=1024)
@@ -25,8 +38,8 @@ def _pattern_parts(pattern: str) -> tuple[_SegPattern, ...] | None:
     Mirrors `GitIgnoreBasicPattern`: a non-dir pattern ending in a bare `*` segment
     matches `sub/x/` or `sub/x` but NOT descendants (`/?$` suffix), while any other
     non-`**` tail matches descendants too (`(?:/|$)` or appended `**`). Segments
-    with character classes (`[...]`) may match `/` in pathspec (e.g. `[^x]`), so
-    they are treated conservatively as `**`.
+    whose compiled segment glob can match `/` (negated char class like `[!x]`)
+    are marked `eats_slash` so reachability can conservatively cross segments.
     """
     raw = pattern if pattern.endswith("\\ ") else pattern.rstrip()
     is_dir_pattern = raw.endswith("/") and not raw.endswith("\\/")
@@ -53,10 +66,7 @@ def _pattern_parts(pattern: str) -> tuple[_SegPattern, ...] | None:
         return None
 
     segs = tuple(
-        {"regex": None, "source": "**", "is_double_star": True}
-        if seg == "**"
-        else _compile_segment(seg)
-        for seg in segs_raw
+        _GLOBSTAR_SEG if seg == "**" else _compile_segment(seg) for seg in segs_raw
     )
     bare_star_tail = (
         not is_dir_pattern
@@ -64,12 +74,7 @@ def _pattern_parts(pattern: str) -> tuple[_SegPattern, ...] | None:
         and not segs[-1]["is_double_star"]
     )
     if not is_dir_pattern and not bare_star_tail and not segs[-1]["is_double_star"]:
-        extra: _SegPattern = {
-            "regex": None,
-            "source": "**",
-            "is_double_star": True,
-        }
-        segs = (*segs, extra)
+        segs = (*segs, _GLOBSTAR_SEG)
     return segs
 
 
@@ -78,10 +83,71 @@ def _compile_segment(seg: str) -> _SegPattern:
     try:
         src_re = _GitIgnoreBasePattern._translate_segment_glob(seg, "literal")
         compiled = re.compile(f"^(?:{src_re})$")
+        # In pathspec, negated character classes (`[^...]`) exclude only listed
+        # chars — unless `/` itself is listed, they can match `/` and span segments.
+        neg_classes = re.findall(r"\[\^([^\]]*)\]", src_re)
+        eats_slash = any("/" not in chars for chars in neg_classes)
     except ValueError, re.error:
         # Conservative fallback: match any segment (never false-prune).
-        return {"regex": None, "source": seg, "is_double_star": True}
-    return {"regex": compiled, "source": seg, "is_double_star": False}
+        return {
+            "regex": None,
+            "source": seg,
+            "is_double_star": True,
+            "is_globstar": False,
+            "eats_slash": True,
+        }
+    return {
+        "regex": compiled,
+        "source": seg,
+        "is_double_star": False,
+        "is_globstar": False,
+        "eats_slash": eats_slash,
+    }
+
+
+def _tail_reaches(tail: list[_SegPattern], rem: list[str]) -> bool:
+    """Whether remaining pattern `tail` can match directory tail `rem`."""
+    if not tail:
+        return True
+    if any(i < len(tail) for i in _step_all(tail, rem)):
+        return True
+    return len(rem) > 1 and any(i < len(tail) for i in _step_all(tail, rem[1:]))
+
+
+def _head_states_for_cut(
+    head: list[_SegPattern], parts: list[str], cut: int
+) -> tuple[int, set[int]]:
+    """Advance `head` segments through `parts[cut:]`, returning `(m, states)`."""
+    states = _eps(head, {0})
+    m = cut
+    while m < len(parts) and states:
+        nxt = _step(head, states, parts[m])
+        if not nxt:
+            break
+        states = nxt
+        m += 1
+    return m, states
+
+
+def _can_reach_after_slash_class(
+    segs: list[_SegPattern], parts: list[str], first_eat: int, last_eat: int
+) -> bool:
+    """Conservative reachability when negated `[^...]` segments can consume `/`.
+
+    Tries both boundary-aligned suffix matching and partial segment-boundary
+    continuation (a slash-eating segment ending mid-way through `parts[m]`),
+    so it over-approximates and never false-prunes.
+    """
+    for cut in range(len(parts)):
+        if any(i < len(segs) for i in _step_all(segs, parts[cut:])):
+            return True
+    head = segs[: last_eat + 1]
+    for cut in range(len(parts)):
+        m, states = _head_states_for_cut(head, parts, cut)
+        for i in states:
+            if first_eat <= i <= last_eat and _tail_reaches(segs[i + 1 :], parts[m:]):
+                return True
+    return False
 
 
 def pattern_reaches_dir(pattern: str, sub_rel: str) -> bool:
@@ -101,27 +167,15 @@ def pattern_reaches_dir(pattern: str, sub_rel: str) -> bool:
         return True
     segs = list(segs_opt)
     parts = sub_rel.split("/")
+    non_globstar_eats = [
+        i for i, s in enumerate(segs) if s["eats_slash"] and not s["is_globstar"]
+    ]
+    if non_globstar_eats:
+        return _can_reach_after_slash_class(
+            segs, parts, non_globstar_eats[0], max(non_globstar_eats)
+        )
     states = _step_all(segs, parts)
-    return any(i < len(segs) for i in states) or _charclass_prefix_reaches(
-        pattern, segs_opt, sub_rel
-    )
-
-
-def _charclass_prefix_reaches(
-    pattern: str, segs_opt: tuple[_SegPattern, ...], sub_rel: str
-) -> bool:
-    """Conservative fallback when `[^x]` segments can consume `/` across segments."""
-    if "[" not in pattern:
-        return False
-    leading: list[str] = []
-    for seg in segs_opt:
-        if seg["is_double_star"] or "[" in seg["source"]:
-            break
-        leading.append(seg["source"])
-    if not leading:
-        return False
-    prefix = "/".join(leading)
-    return sub_rel == prefix or sub_rel.startswith(f"{prefix}/")
+    return any(i < len(segs) for i in states)
 
 
 def _layer_sub(rel: str, base: str) -> str | None:
@@ -136,19 +190,50 @@ def _layer_sub(rel: str, base: str) -> str | None:
 
 
 def pattern_covers_subtree(pattern: str, regex: re.Pattern[str], sub_rel: str) -> bool:
-    """Whether `pattern` matches every descendant file strictly inside `sub_rel`."""
-    if "[" in pattern:
-        # `[^x]`-style classes can consume `/` at the boundary only for some children.
+    """Whether `pattern` matches EVERY descendant file strictly inside `sub_rel`.
+
+    Requires an explicit subtree pattern (`dir/` or `dir/**` — never a synthetic
+    appended `**` on a file glob like `_*` or `sub/a/*_*` which only matches a
+    subset of child names). Checks regex on the directory prefix `sub_rel + "/"`
+    (via `search`) so `**/` unanchored `/` and `dir/` `^dir/` forms match.
+    """
+    if "[" in pattern or not pattern:
         return False
-    try:
-        segs_opt = _pattern_parts(pattern)
-    except ValueError:
+    if not (pattern.endswith("/") or pattern.endswith("/**") or pattern in ("*", "**")):
         return False
-    # Probe a representative child to reject patterns that only match `sub_rel/`.
-    probe = f"{sub_rel}/__child_probe__" if sub_rel else "__child_probe__"
-    if segs_opt is None:
-        return bool(regex.search(probe))
-    return segs_opt[-1]["is_double_star"] and bool(regex.search(probe))
+    if not (regex.search(f"{sub_rel}/") if sub_rel else regex.search("x/")):
+        return False
+    # Also ensure regex matches an arbitrary nested child (`sub_rel/a/b.py`), not
+    # just one level (`sub/a/*` cannot because its suffix is `/?$`).
+    sample = f"{sub_rel}/a/b.py" if sub_rel else "a/b.py"
+    return bool(regex.search(sample))
+
+
+def _apply_spec_reach(
+    spec: PathSpec, sub_rel: str, live: set[str], inherited: bool
+) -> bool:
+    """Apply `spec` rules to live positive regexes `live` and incoming `inherited`.
+
+    Returns `(inherited, subtree_cleared)`. `inherited` (an incoming match flag
+    from outer config layers whose exact positive regexes were not tracked) is
+    cleared only by a negated pattern proven to cover the whole subtree; exact
+    regex negations still remove matching entries from `live`.
+    """
+    for pat in spec.patterns:
+        if pat.regex is None or pat.include is None or not pat.pattern:
+            continue
+        key = pat.regex.pattern
+        if pat.include is True:
+            if pattern_reaches_dir(pat.pattern, sub_rel):
+                live.add(key)
+        else:
+            body = pat.pattern[1:]
+            if pattern_covers_subtree(body, pat.regex, sub_rel):
+                live.clear()
+                inherited = False
+            else:
+                live.discard(key)
+    return inherited
 
 
 def spec_reaches_sub(spec: PathSpec, sub_rel: str, matched: bool = False) -> bool:
@@ -160,28 +245,9 @@ def spec_reaches_sub(spec: PathSpec, sub_rel: str, matched: bool = False) -> boo
     while partial `!` rules only clear reachability when proven to cover the whole
     subtree. Carrying `matched` in lets callers compose across config layers.
     """
-    pos_regexes: set[str] = set()
-    local = False
-    for pat in spec.patterns:
-        if pat.regex is None or pat.include is None or not pat.pattern:
-            continue
-        if pat.include is True:
-            if pattern_reaches_dir(pat.pattern, sub_rel):
-                local = True
-                pos_regexes.add(pat.regex.pattern)
-        else:
-            body = pat.pattern[1:]
-            if pattern_covers_subtree(body, pat.regex, sub_rel):
-                local = False
-                matched = False
-            elif (
-                local
-                and pat.regex.pattern in pos_regexes
-                and pos_regexes == {pat.regex.pattern}
-            ):
-                # Same regex as the only positive(s) so far: exact cancellation.
-                local = False
-    return matched or local
+    live: set[str] = set()
+    inherited = _apply_spec_reach(spec, sub_rel, live, matched)
+    return inherited or bool(live)
 
 
 def chain_has_positive_includes(
@@ -196,14 +262,16 @@ def chain_has_positive_includes(
 
 def chain_reaches_dir(chain: tuple[tuple[str, PathSpec | None], ...], rel: str) -> bool:
     """Return whether an include chain (root-to-leaf layers) matches inside `rel`."""
-    matched = False
+    live: set[str] = set()
+    inherited = False
     for base, spec in chain:
         if spec is None:
             continue
         sub = _layer_sub(rel, base)
-        if sub is not None:
-            matched = spec_reaches_sub(spec, sub, matched)
-    return matched
+        if sub is None:
+            continue
+        inherited = _apply_spec_reach(spec, sub, live, inherited)
+    return inherited or bool(live)
 
 
 def negated_spec_reaches(spec: PathSpec, sub_rel: str) -> bool:
@@ -224,9 +292,10 @@ def exclude_spec_covers_subtree(
 ) -> bool:
     """Whether exclude chain reaching `sub_rel` excludes EVERY descendant of `sub_rel`.
 
-    Positive patterns matching the whole subtree establish exclusion; any negated
-    rule reaching inside `sub_rel` conservatively un-proves whole-subtree exclusion.
-    Pass `excluded=True` to carry exclusion in from an outer config layer.
+    Positive patterns establish whole-subtree exclusion only via
+    `pattern_covers_subtree` (`dir/` or `dir/**` shapes). Any negated rule reaching
+    inside `sub_rel` clears `excluded` (re-inclusion overrides outer excludes in
+    `_match_chain`). Pass `excluded=True` to carry exclusion from outer layers.
     """
     local = False
     for pat in spec.patterns:

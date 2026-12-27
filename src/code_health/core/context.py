@@ -22,6 +22,8 @@ from code_health.paths.reach import (
     chain_has_positive_includes,
     chain_reaches_dir,
     exclude_spec_covers_subtree,
+    negated_spec_reaches,
+    pattern_reaches_dir,
 )
 from code_health.preflight import GitEnvironment, detect_git_environment
 
@@ -347,8 +349,8 @@ def _chain_dir_excluded(
     """Fold layer exclude specs root-to-leaf for whole-subtree exclusion of `rel`.
 
     Returns True only when every descendant file inside `rel` is excluded by
-    `_match_chain` (`exclude=True` on every child path), conservatively carrying
-    exclusion from outer layers and clearing it on any `!` reach or non-covering layer.
+    `_match_chain` (`exclude=True` on every child path): exclusion established
+    in an outer layer persists unless a later layer has a `!` rule reaching inside.
     """
     excluded = False
     for base, spec in chain:
@@ -403,12 +405,78 @@ def _check_cannot_reach(
         return True
     if chain_has_positive_includes(inc_pairs):
         # Tier 2 includes decide alone and override tiers 3/4 (common rules).
-        return not chain_reaches_dir(inc_pairs, rel)
+        return not _includes_survive_excludes(inc_pairs, exc_pairs, rel)
     if _chain_dir_excluded(rel, common_exc_pairs):
         return True
     if chain_has_positive_includes(common_inc_pairs):
-        return not chain_reaches_dir(common_inc_pairs, rel)
+        return not _includes_survive_excludes(common_inc_pairs, common_exc_pairs, rel)
     return special
+
+
+def _layer_sub_or_empty(rel: str, base: str) -> str:
+    """Return `rel` relative to `base` with root mapped to `""`."""
+    sub = _layer_rel(rel, base)
+    return "" if sub is None or sub == "." else sub
+
+
+def _active_positive_regexes(
+    pairs: tuple[tuple[str, PathSpec | None], ...],
+) -> set[str]:
+    """Collect normalized regexes of positive patterns in `pairs`."""
+    regexes: set[str] = set()
+    for _base, spec in pairs:
+        if spec is None:
+            continue
+        for pat in spec.patterns:
+            if pat.include is True and pat.regex is not None:
+                regexes.add(pat.regex.pattern)
+    return regexes
+
+
+def _any_inc_survives(
+    inc_pairs: tuple[tuple[str, PathSpec | None], ...],
+    exc_regexes: set[str],
+    rel: str,
+) -> bool:
+    """Whether any reaching positive include regex is not in `exc_regexes`."""
+    for base, spec in inc_pairs:
+        if spec is None:
+            continue
+        sub_rel = _layer_sub_or_empty(rel, base)
+        for pat in spec.patterns:
+            if (
+                pat.include is True
+                and pat.pattern
+                and pat.regex is not None
+                and pat.regex.pattern not in exc_regexes
+                and pattern_reaches_dir(pat.pattern, sub_rel)
+            ):
+                return True
+    return False
+
+
+def _includes_survive_excludes(
+    inc_pairs: tuple[tuple[str, PathSpec | None], ...],
+    exc_pairs: tuple[tuple[str, PathSpec | None], ...],
+    rel: str,
+) -> bool:
+    """Whether positive includes can still match a file inside `rel` after excludes.
+
+    `_is_selected` returns `_match_chain(includes)` directly whenever
+    `_match_chain(excludes)` is False. Prune only when no `!` exclude reaching
+    `rel` can un-exclude and every reaching positive include regex is excluded.
+    """
+    if not chain_reaches_dir(inc_pairs, rel):
+        return False
+    for base, spec in exc_pairs:
+        if spec is not None and negated_spec_reaches(
+            spec, _layer_sub_or_empty(rel, base)
+        ):
+            return True
+    exc_regexes = _active_positive_regexes(exc_pairs)
+    if not exc_regexes:
+        return True
+    return _any_inc_survives(inc_pairs, exc_regexes, rel)
 
 
 def _chain_for_dir(
@@ -433,7 +501,7 @@ def _descend_dir(
     key = (stat_res.st_dev, stat_res.st_ino)
     if key in state.ancestors:
         return
-    if item.is_symlink() or outside:
+    if item.is_symlink() or outside or in_git:
         # Prune ignored/excluded symlinks before descending (git check-ignore
         # cannot handle paths beyond a symlink, so use pathspec semantics).
         # Prune only when no check can select inside this symlink.
