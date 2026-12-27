@@ -213,7 +213,7 @@ def ui_paths(ctx: Context[Settings]) -> list[str]:
 def scan_zig_batch(ctx: Context[Settings], paths: tuple[str, ...]) -> Result:
     """Parse one batch of Zig files and return local findings plus compact facts."""
     state = create_state()
-    runner = _Runner(config=ctx.config, state=state)
+    runner = _Runner(config=ctx.merged_config, state=state)
     infos: list[ZigFileInfo] = []
 
     for path in paths:
@@ -244,13 +244,13 @@ def scan_blueprints(ctx: Context[Settings], paths: tuple[str, ...]) -> Result:
         mark_covered(state, "blueprint")
 
     templates, blp_findings, blp_errors = analyze_blueprints(
-        contents, ctx.config.lint_rules
+        contents, ctx.merged_config.lint_rules
     )
     if blp_errors:
         state.errors.extend(blp_errors)
         state.incomplete = True
     for finding in blp_findings:
-        record_finding(state, ctx.config, Occurrence(finding.name, finding, []))
+        record_finding(state, ctx.merged_config, Occurrence(finding.name, finding, []))
 
     return _build_result(state, ("blueprint", templates))
 

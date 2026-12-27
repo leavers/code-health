@@ -229,7 +229,7 @@ class _LanguageTask(Task[Settings]):
 
         contents = {path: ctx.read_text(path) for path in self.paths}
         cycles = _cycles(_edges(contents, set(self.paths)))
-        ignored = set(ctx.config.ignore_cycles)
+        ignored = set(ctx.merged_config.ignore_cycles)
         blockers: list[Blocker] = []
         for component in cycles:
             text = _cycle_text(component)

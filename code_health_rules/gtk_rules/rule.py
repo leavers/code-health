@@ -61,7 +61,7 @@ def _reduce_gtk_results(
             infos.extend(payload)
         elif kind == "blueprint":
             templates.extend(payload)
-    cross = reduce_cross_file(ctx.config, infos, templates)
+    cross = reduce_cross_file(ctx.merged_config, infos, templates)
     final = Result.merge([merged, cross])
     if final.coverage is None:
         final.coverage = Coverage()
@@ -79,7 +79,7 @@ class Rule(Task[Settings]):
         if missing:
             joined = ", ".join(missing)
             raise ConfigError(f"gtk-rules requires missing tool(s): {joined}")
-        has_lint = bool(ctx.config.lint_rules) or any(
+        has_lint = bool(ctx.merged_config.lint_rules) or any(
             cfg.lint_rules for _base, cfg in ctx.layers
         )
         if has_lint:
