@@ -432,3 +432,35 @@ def test_root_common_without_excludes_keeps_defaults_and_empty_list_disables(
         "node_modules/vendor.py",
         "src/app.py",
     ]
+
+
+def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "unreadable").mkdir()
+
+    repo = tmp_path / "repo"
+    (repo / "sub" / "a").mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "sub" / "a" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "sub" / "external").symlink_to(outside, target_is_directory=True)
+    (repo / "sub" / ".code-health.toml").write_text(
+        '[dependency-direction]\nincludes = ["/[ab]/main.py"]\n',
+        encoding="utf-8",
+    )
+
+    real_scandir = os.scandir
+
+    def guarded_scandir(path: os.PathLike[str] | str = "."):
+        if Path(path) == outside / "unreadable":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    assert ctx.files_for("dependency-direction") == ["sub/a/main.py"]

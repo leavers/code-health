@@ -221,6 +221,11 @@ def _load_tsconfig_paths(root: Path, tsconfig_rel: str) -> _TsConfigPaths:
     tsconfig_path = (root / tsconfig_rel).resolve()
     if not tsconfig_path.is_relative_to(root.resolve()):
         return _TsConfigPaths()
+    try:
+        if not tsconfig_path.is_file():
+            return _TsConfigPaths()
+    except OSError:
+        return _TsConfigPaths()
     data = _decode_tsconfig(tsconfig_path)
     if data is None:
         return _TsConfigPaths()

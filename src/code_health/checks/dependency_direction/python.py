@@ -83,29 +83,21 @@ def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     current = directory
     while current and current in py_init_dirs:
         current = current.rsplit("/", 1)[0] if "/" in current else ""
-    if directory not in py_init_dirs and current != directory:
-        # Non-package subdirectory inside a regular package: only directories
-        # above the regular package chain (e.g. `src` for `src/pkg/ns`) plus
-        # repo root are search roots; subdirs like `src/pkg/ns` or `a/ns` must
-        # never shadow sibling top-level packages.
-        outer: list[str] = []
-        parent = current
-        while parent:
-            if parent not in py_init_dirs:
-                outer.append(parent)
-            parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
-        outer.reverse()
-        roots = outer[:1] if outer and current else []
-        return [*roots, ""]
     if directory not in py_init_dirs:
-        # Non-package hierarchy: outermost non-package root plus repo root.
-        parent = directory
+        # Non-package directory: if inside regular package(s), search only
+        # directories above the top regular package chain plus repo root
+        # (`a/ns` -> [""], `src/pkg/ns` -> ["src", ""]); otherwise search
+        # outermost non-package directory plus repo root.
         chain: list[str] = []
+        parent = directory
         while parent:
             chain.append(parent)
             parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
-        outermost = chain[-1] if chain else ""
-        return [outermost, ""] if outermost else [""]
+        chain.reverse()  # outermost ancestor first
+        pos = next((i for i, d in enumerate(chain) if d in py_init_dirs), len(chain))
+        above = chain[:pos] if pos < len(chain) else chain[:1]
+        roots = [above[0]] if above else []
+        return [*roots, ""]
     # Regular package files search the parent of the top-level package chain,
     # then fall back to the repository root (handles both src-layout
     # `import b.b` and root-anchored `import src.b.b`).
@@ -116,7 +108,7 @@ def _best_module(prefix: str, known: set[str]) -> str | None:
     """Resolve one prefix to a known ``.py`` module or package ``__init__.py``."""
     if not prefix:
         return "__init__.py" if "__init__.py" in known else None
-    for candidate in (f"{prefix}.py", f"{prefix}/__init__.py"):
+    for candidate in (f"{prefix}/__init__.py", f"{prefix}.py"):
         if candidate in known:
             return candidate
     return None

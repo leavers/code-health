@@ -359,8 +359,9 @@ def test_r3_package_blocker_sort_order_survives_report(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("shadow_subdir", ["a/ns/b", "a/b"])
 def test_r4_root_level_regular_package_non_pkg_subdir_does_not_shadow(
-    tmp_path: Path,
+    tmp_path: Path, shadow_subdir: str
 ) -> None:
     _write_files(
         tmp_path,
@@ -368,10 +369,9 @@ def test_r4_root_level_regular_package_non_pkg_subdir_does_not_shadow(
             ".code-health.toml": TOML_PY_ON,
             "a/__init__.py": "",
             "a/ns/main.py": "import b.mod\n",
-            "a/ns/b/mod.py": "",
+            f"{shadow_subdir}/mod.py": "",
             "b/__init__.py": "",
-            "b/mod.py": "",
-            "b/back.py": "import a.ns.main\n",
+            "b/mod.py": "import a.ns.main\n",
         },
     )
     # a/ns/main.py belongs to package `a` and must import top-level `b`, not a/ns/b.
@@ -470,3 +470,50 @@ def test_r4_mixed_language_and_custom_same_name_sorting(tmp_path: Path) -> None:
     mixed = CheckResult(blockers=[cyc, custom])
     assert mixed.sorted_blockers() == [custom, cyc]
     assert "cycle_order" not in cyc.to_dict()
+
+
+def test_r5_package_and_same_name_module_priority(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": TOML_PY_ON,
+            "a.py": "import a.mod\n",
+            "a/__init__.py": "",
+            "a/mod.py": "from . import sibling\n",
+            "a/sibling.py": "import a.mod\n",
+        },
+    )
+    # `from . import sibling` inside package `a` must resolve `a/__init__.py`,
+    # not the sibling top-level file `a.py`, so no `.` <-> `a` cycle appears.
+    pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    assert (
+        all(
+            pkg_dir not in b.message.split(" (")[0].split("<->")
+            for b in pkg
+            for pkg_dir in ['"."']
+        )
+        or pkg == []
+    )
+
+
+def test_r5_zig_add_module_long_comment_and_tsconfig_fifo_guard(
+    tmp_path: Path,
+) -> None:
+    from code_health.checks.dependency_direction.typescript import (
+        _load_tsconfig_paths,
+    )
+    from code_health.checks.dependency_direction.zig import (
+        _parse_build_zig_modules,
+    )
+
+    comment = "// " + ("x" * 600) + "\n"
+    (tmp_path / "build.zig").write_text(
+        f'_ = b.addModule("host", .{{\n{comment}'
+        '    .root_source_file = b.path("src/host/root.zig"),\n});\n',
+        encoding="utf-8",
+    )
+    assert _parse_build_zig_modules(tmp_path) == {"host": "src/host/root.zig"}
+
+    fifo = tmp_path / "tsconfig.json"
+    __import__("os").mkfifo(fifo)
+    assert _load_tsconfig_paths(tmp_path, "tsconfig.json").entries == ()

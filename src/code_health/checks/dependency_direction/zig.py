@@ -25,7 +25,6 @@ ROOT_SOURCE_RE = re.compile(
     r'(?:b?\.path\(\s*"([^"]+)"\s*\)|\.\{\s*\.cwd_relative\s*=\s*"([^"]+)")'
 )
 ZIG_IMPORT_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
-MODULE_WINDOW_CHARS = 400
 MAX_PAIR_EXAMPLES = 3
 
 
@@ -109,7 +108,7 @@ def _parse_build_zig_modules(root: Path) -> dict[str, str]:
 
 def _module_window_end(content: str, start: int, next_start: int) -> int:
     """Bound the text window searched for one addModule root_source_file."""
-    end = min(len(content), start + MODULE_WINDOW_CHARS, next_start)
+    end = min(len(content), next_start)
     semicolon = content.find(";", start, end)
     return semicolon if semicolon != -1 else end
 

@@ -295,19 +295,28 @@ def _include_roots(config: Config) -> tuple[str, ...]:
                 default=len(cleaned),
             )
             prefix = cleaned[:cut].rstrip("/")
-            joined = f"{base}/{prefix}" if base and prefix else base or prefix
-            roots.append(joined)
+            # Keep empty-prefix patterns anchored only to `base` itself (not
+            # `base` as a directory prefix of arbitrary special children).
+            roots.append(f"{base}/" if base and not prefix else base or prefix)
     return tuple(sorted(set(roots)))
 
 
 def _include_touches_dir(rel: str, roots: tuple[str, ...]) -> bool:
     """Return whether an include pattern can select inside special directory `rel`."""
     prefix = f"{rel}/"
-    return any(
-        root
-        and (root == rel or root.startswith(prefix) or prefix.startswith(f"{root}/"))
-        for root in roots
-    )
+    for root in roots:
+        if root.endswith("/"):
+            # Exact-base marker: only touch the directory itself, never
+            # recurse into arbitrary children merely under `root`.
+            base_dir = root[:-1]
+            if rel == base_dir:
+                return True
+            continue
+        if root and (
+            root == rel or root.startswith(prefix) or prefix.startswith(f"{root}/")
+        ):
+            return True
+    return False
 
 
 def _stat_entry(entry: os.DirEntry[str]) -> tuple[os.stat_result | None, bool]:
