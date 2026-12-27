@@ -7,20 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from code_health.core.models import Blocker, CheckResult
-
-CHECK_DESCRIPTIONS: dict[str, str] = {
-    "readability": "function, file, complexity, and nesting thresholds",
-    "parameter-sanity": "unnecessary optional or unused internal parameters",
-    "comment-coverage": "docstrings and inline comments on public code",
-    "duplication": "repeated blocks across source files",
-    "directory-structure": "file counts and singleton directories",
-    "document-quality": "README length and broken Markdown links",
-    "dependency-direction": (
-        "file import cycles and optional per-language package cross-reference cycles"
-    ),
-    "gtk-rules": "GTK/GObject and Blueprint widget rules",
-}
+from code_health.core.models import Blocker, Result
 
 ReportStatus = Literal["clean", "failed", "incomplete"]
 
@@ -32,13 +19,14 @@ class Report:
     command: str
     repo: str
     status: ReportStatus
-    checks: dict[str, CheckResult]
+    checks: dict[str, Result]
     errors: list[str] = field(default_factory=list)
+    descriptions: dict[str, str] = field(default_factory=dict)
     version: int = 1
     tool: str = "code-health"
 
     def to_dict(self) -> dict[str, object]:
-        """Return the JSON-compatible dictionary."""
+        """Return the JSON-compatible dictionary preserving check order."""
         coverage = {
             name: result.coverage.to_dict()
             for name, result in self.checks.items()
@@ -79,12 +67,31 @@ def _format_location(blocker: Blocker) -> str:
     return f" {location}"
 
 
-def _is_visible(result: CheckResult) -> bool:
-    """Return whether a check has blockers, errors, or incomplete coverage."""
+def _is_visible(result: Result) -> bool:
+    """Return whether a rule has blockers, errors, notes, or incomplete coverage."""
     missing = result.coverage is not None and bool(result.coverage.missing)
     return bool(
         result.blockers or result.errors or result.notes or result.incomplete or missing
     )
+
+
+def _render_section(name: str, result: Result, description: str | None) -> list[str]:
+    """Render one visible rule section for human-readable output."""
+    header = f"{name} — {description}" if description else name
+    lines = [header]
+    for blocker in result.sorted_blockers():
+        loc = _format_location(blocker)
+        lines.append(f"  [blocker] {blocker.rule}{loc}: {blocker.message}")
+    for error in result.errors:
+        lines.append(f"  error: {error}")
+    for note in result.notes:
+        lines.append(f"  note: {note}")
+    if result.coverage and result.coverage.missing:
+        lines.append(
+            "  incomplete parse coverage: " + ", ".join(result.coverage.missing)
+        )
+    lines.append("")
+    return lines
 
 
 def render_human(report: Report) -> str:
@@ -100,20 +107,7 @@ def render_human(report: Report) -> str:
     if report.errors and visible:
         lines.append("")
     for name, result in visible:
-        description = CHECK_DESCRIPTIONS.get(name, "custom check")
-        lines.append(f"{name} — {description}")
-        for blocker in result.sorted_blockers():
-            loc = _format_location(blocker)
-            lines.append(f"  [blocker] {blocker.rule}{loc}: {blocker.message}")
-        for error in result.errors:
-            lines.append(f"  error: {error}")
-        for note in result.notes:
-            lines.append(f"  note: {note}")
-        if result.coverage and result.coverage.missing:
-            lines.append(
-                "  incomplete parse coverage: " + ", ".join(result.coverage.missing)
-            )
-        lines.append("")
+        lines.extend(_render_section(name, result, report.descriptions.get(name)))
     total = sum(len(result.blockers) for result in report.checks.values())
     if total:
         lines.append(f"summary: {total} blocker(s)")
@@ -123,7 +117,7 @@ def render_human(report: Report) -> str:
 def build_report(
     command: str,
     repo: str | Path,
-    checks: dict[str, CheckResult],
+    checks: dict[str, Result],
     extra_errors: list[str] | None = None,
 ) -> Report:
     """Build the serializable report for an invocation."""

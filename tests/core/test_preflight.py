@@ -2,97 +2,96 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from code_health.core.config import BUILTIN_CHECKS, parse_config
 from code_health.core.errors import ConfigError, GitError, UsageError
+from code_health.loader import Manifest
 from code_health.preflight import (
     PreflightRequest,
     detect_git_environment,
-    resolve_selected_checks,
+    resolve_selected_rules,
     run_preflight,
 )
 
-from ..support import gtk
 
-
-def test_resolve_selected_checks_respects_defaults_and_enabled_flags() -> None:
-    config = parse_config({"readability": {"enabled": False}})
-    selected = resolve_selected_checks(config, ())
-
-    assert "readability" not in selected
-    assert "gtk-rules" not in selected
-    assert len(selected) == len(BUILTIN_CHECKS) - 2
-
-
-def test_resolve_selected_checks_rejects_unknown_name() -> None:
-    config = parse_config({})
-    with pytest.raises(UsageError, match="unknown check"):
-        resolve_selected_checks(config, ("nope",))
-
-
-def test_custom_checks_require_allow_flag_only_when_selected_and_enabled() -> None:
-    config = parse_config(
-        {
-            "custom-checks": {
-                "arch": {"command": ["echo", "ok"]},
-                "disabled-custom": {"command": ["echo"], "enabled": False},
-            }
-        }
+def _manifest(rule_id: str, tmp_path: Path) -> Manifest:
+    module_name = rule_id.replace("-", "_")
+    return Manifest(
+        id=rule_id,
+        module_name=module_name,
+        api_version=1,
+        description=f"{rule_id} description",
+        path=tmp_path / "code_health_rules" / module_name,
+        search_root=tmp_path,
     )
 
-    run_preflight(
-        Path("."),
-        config,
-        PreflightRequest(requested=("readability",), no_gitignore=True),
+
+def test_resolve_selected_rules_preserves_declaration_order(tmp_path: Path) -> None:
+    manifests = {
+        "alpha": _manifest("alpha", tmp_path),
+        "beta": _manifest("beta", tmp_path),
+        "gamma": _manifest("gamma", tmp_path),
+    }
+
+    assert resolve_selected_rules(("gamma", "alpha"), manifests, ()) == (
+        "gamma",
+        "alpha",
     )
-
-    with pytest.raises(UsageError, match="--allow-custom-checks"):
-        run_preflight(Path("."), config, PreflightRequest(no_gitignore=True))
-
-    state = run_preflight(
-        Path("."),
-        config,
-        PreflightRequest(
-            requested=("arch",), allow_custom_checks=True, no_gitignore=True
-        ),
-    )
-    assert state.selected == ("arch",)
+    assert resolve_selected_rules(
+        ("gamma", "alpha"), manifests, ("alpha", "alpha")
+    ) == ("alpha",)
 
 
-def test_gtk_tools_preflight_follows_three_state_and_selection(monkeypatch) -> None:
-    monkeypatch.setattr("code_health.preflight.shutil.which", lambda _name: None)
+def test_resolve_selected_rules_rejects_unknown_unconfigured_and_empty(
+    tmp_path: Path,
+) -> None:
+    manifests = {
+        "alpha": _manifest("alpha", tmp_path),
+        "beta": _manifest("beta", tmp_path),
+    }
 
-    enabled_cfg = parse_config({"gtk-rules": gtk()})
-    with pytest.raises(ConfigError, match="blueprint-compiler"):
+    with pytest.raises(ConfigError, match="no rules configured"):
+        resolve_selected_rules((), manifests, ())
+
+    with pytest.raises(UsageError, match="unknown rule nope"):
+        resolve_selected_rules((), manifests, ("nope",))
+
+    with pytest.raises(UsageError, match="unknown rule missing"):
+        resolve_selected_rules(("missing",), manifests, ())
+
+    with pytest.raises(UsageError, match="not configured"):
+        resolve_selected_rules(("alpha",), manifests, ("beta",))
+
+
+def test_run_preflight_requires_allow_rules_flag(tmp_path: Path) -> None:
+    manifests = {"alpha": _manifest("alpha", tmp_path)}
+
+    with pytest.raises(UsageError, match="--allow-rules"):
         run_preflight(
-            Path("."),
-            enabled_cfg,
-            PreflightRequest(requested=("gtk-rules",), no_gitignore=True),
+            tmp_path,
+            ("alpha",),
+            manifests,
+            PreflightRequest(no_gitignore=True),
         )
 
-    run_preflight(
-        Path("."),
-        enabled_cfg,
-        PreflightRequest(requested=("readability",), no_gitignore=True),
-    )
-
-    disabled_cfg = parse_config({"gtk-rules": gtk(enabled=False)})
     state = run_preflight(
-        Path("."),
-        disabled_cfg,
-        PreflightRequest(requested=("gtk-rules",), no_gitignore=True),
+        tmp_path,
+        ("alpha",),
+        manifests,
+        PreflightRequest(allow_rules=True, no_gitignore=True),
     )
-    assert state.selected == ()
+    assert state.selected == ("alpha",)
+    assert state.git_env.mode == "disabled"
 
 
-def test_detect_git_environment_four_scenarios(tmp_path: Path, monkeypatch) -> None:
+def test_detect_git_environment_scenarios(tmp_path: Path, monkeypatch) -> None:
     disabled = detect_git_environment(tmp_path, no_gitignore=True)
     assert disabled.mode == "disabled"
 
-    monkeypatch.setattr("code_health.preflight.shutil.which", lambda _name: None)
+    monkeypatch.setattr("code_health.paths.git.shutil.which", lambda _name: None)
     plain = detect_git_environment(tmp_path, no_gitignore=False)
     assert plain.mode == "no-git"
     assert plain.error is None
@@ -103,8 +102,19 @@ def test_detect_git_environment_four_scenarios(tmp_path: Path, monkeypatch) -> N
     assert missing_git.error is not None
 
     monkeypatch.setattr(
-        "code_health.preflight.shutil.which", lambda _name: "/usr/bin/git"
+        "code_health.paths.git.shutil.which", lambda _name: "/usr/bin/git"
     )
     (tmp_path / ".git" / "HEAD").write_text("corrupt", encoding="utf-8")
     with pytest.raises(GitError):
         detect_git_environment(tmp_path, no_gitignore=False)
+
+
+def test_detect_git_environment_real_repo(tmp_path: Path) -> None:
+    subprocess.run(
+        ["git", "init", str(tmp_path)],
+        check=True,
+        capture_output=True,
+    )
+    state = detect_git_environment(tmp_path, no_gitignore=False)
+    assert state.mode == "git"
+    assert state.git_executable is not None

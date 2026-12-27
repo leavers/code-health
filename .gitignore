@@ -14,3 +14,6 @@ build/
 # Kata local project binding
 .kata.toml
 .kata.local.toml
+
+# Locally deployed code-health rules
+/.code-health/rules

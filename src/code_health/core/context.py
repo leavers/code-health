@@ -11,15 +11,18 @@ from typing import Any
 
 from pathspec import PathSpec
 
-from code_health.core.config import BUILTIN_CHECKS, CONFIG_FILENAME, Config
+from code_health.core.config import CONFIG_FILENAME, LOCAL_RULES_DIR_REL, Config
 from code_health.core.errors import ExecutionError
-from code_health.paths.git import git_ignored_set
+from code_health.paths.git import (
+    GitEnvironment,
+    detect_git_environment,
+    git_ignored_set,
+)
 from code_health.paths.ignore import (
     dir_ignored_by_pathspec,
     pathspec_ignored_set,
 )
 from code_health.paths.reach import check_cannot_reach_subtree
-from code_health.preflight import GitEnvironment, detect_git_environment
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +50,7 @@ class _WalkState:
 
 @dataclass(frozen=True, slots=True)
 class _LayerRules:
-    """Pre-compiled rules for one config-directory layer and one check."""
+    """Pre-compiled rules for one config-directory layer and one rule."""
 
     base: str
     inc: PathSpec | None
@@ -60,34 +63,31 @@ def _spec(patterns: list[str]) -> PathSpec | None:
 
 
 def _own_rules(
-    cfg: Config, layered: bool, check_name: str, custom_name: str | None
+    cfg: Config, layered: bool, rule_name: str
 ) -> tuple[list[str], list[str]]:
-    """Return layer-own (unmerged) includes/excludes for `check_name`."""
+    """Return layer-own (unmerged) includes/excludes for `rule_name`."""
     if layered:
-        if custom_name is not None:
-            return cfg.layer_rules.get(f"custom:{custom_name}", ([], []))
-        key = "common" if check_name == "common" else check_name.replace("-", "_")
-        return cfg.layer_rules.get(key, ([], []))
-    if custom_name is not None:
-        custom = cfg.custom_checks.get(custom_name)
-        return (custom.includes, custom.excludes) if custom else ([], [])
-    section = getattr(cfg, check_name.replace("-", "_"))
-    return section.includes, section.excludes
+        return cfg.layer_rules.get(rule_name, ([], []))
+    if rule_name == "common":
+        return cfg.common.includes, cfg.common.excludes
+    section = cfg.sections.get(rule_name)
+    if section is None:
+        return [], []
+    return list(section.includes), list(section.excludes)
 
 
 def _chain_rules(
     layers: list[tuple[str, Config]],
     layered: bool,
-    check_name: str,
-    custom_name: str | None = None,
+    rule_name: str,
 ) -> tuple[list[_LayerRules], list[_LayerRules]]:
     """Build root-to-leaf chain rules using each layer's OWN patterns."""
     check_layers: list[_LayerRules] = []
     common_layers: list[_LayerRules] = []
     for base, cfg in layers:
-        inc, exc = _own_rules(cfg, layered, check_name, custom_name)
+        inc, exc = _own_rules(cfg, layered, rule_name)
         check_layers.append(_LayerRules(base, _spec(inc), _spec(exc)))
-        c_inc, c_exc = _own_rules(cfg, layered, "common", None)
+        c_inc, c_exc = _own_rules(cfg, layered, "common")
         common_layers.append(_LayerRules(base, _spec(c_inc), _spec(c_exc)))
     return check_layers, common_layers
 
@@ -128,7 +128,7 @@ def _has_non_negated_pattern(layers: list[_LayerRules]) -> bool:
 
 @dataclass(slots=True)
 class ScanContext:
-    """Shared filesystem view and per-check file selection for a scan."""
+    """Shared filesystem view and per-rule file selection for a scan."""
 
     repo: Path
     config: Config
@@ -172,31 +172,26 @@ class ScanContext:
         return bases
 
     def section_for(self, name: str, rel: str) -> Any:
-        """Return a check's settings section for the config governing rel."""
-        return getattr(self.config_for(rel), name.replace("-", "_"))
+        """Return a rule's settings section for the config governing rel."""
+        return self.config_for(rel).sections.get(name)
 
     def files_for(self, check_name: str) -> list[str]:
-        """Return sorted logical paths selected for one built-in or custom check."""
+        """Return sorted logical paths selected for one rule or 'common'."""
         cached = self._cache.get(check_name)
         if cached is not None:
             return list(cached)
 
         layered = bool(self.config.layers)
-        custom_name = (
-            check_name
-            if check_name not in BUILTIN_CHECKS and check_name != "common"
-            else None
-        )
         by_base = dict(self._layers)
         selected: list[str] = []
-        rules_cache: dict[tuple[str, ...], tuple] = {}
+        rules_cache: dict[tuple[str, ...], tuple[Any, ...]] = {}
         for entry in self._entries:
             chain_bases = tuple(self._ancestor_bases(entry.rel))
             rules = rules_cache.get(chain_bases)
             if rules is None:
                 chain_layers = [(b, by_base[b]) for b in chain_bases]
                 check_chain, common_chain = _chain_rules(
-                    chain_layers, layered, check_name, custom_name
+                    chain_layers, layered, check_name
                 )
                 rules = (
                     check_chain,
@@ -215,7 +210,7 @@ class ScanContext:
         self._cache[check_name] = ordered
         return list(ordered)
 
-    def _is_selected(self, entry: ScannedEntry, rules: tuple) -> bool:
+    def _is_selected(self, entry: ScannedEntry, rules: tuple[Any, ...]) -> bool:
         """Evaluate six-tier precedence composed across config layers."""
         check_chain, check_has_inc, common_chain, common_has_inc = rules
         rel = entry.rel
@@ -237,7 +232,7 @@ class ScanContext:
         )
 
     def unfiltered_paths(self) -> list[str]:
-        """Return non-special file paths without common/check excludes applied."""
+        """Return non-special file paths without common/rule excludes applied."""
         return sorted(
             entry.rel
             for entry in self._entries
@@ -301,6 +296,8 @@ def _scan_dir(
 
     for item in raw_entries:
         rel = f"{rel_dir}/{item.name}" if rel_dir else item.name
+        if rel == LOCAL_RULES_DIR_REL:
+            continue
         stat_res, is_broken = _stat_entry(item)
         if is_broken:
             entries.append(ScannedEntry(rel, True, True, state.via_dir_symlink))
@@ -319,9 +316,9 @@ def _scan_dir(
 
 
 _PruneRules = tuple[
-    tuple[tuple[_LayerRules, ...], ...],  # per-check exclude chains
+    tuple[tuple[_LayerRules, ...], ...],  # per-rule exclude chains
     tuple[_LayerRules, ...],  # common exclude chain
-    tuple[tuple[_LayerRules, ...], ...],  # per-check include chains
+    tuple[tuple[_LayerRules, ...], ...],  # per-rule include chains
     tuple[_LayerRules, ...],  # common include chain
 ]
 
@@ -339,10 +336,10 @@ def _pairs_for(
 
 
 def _dir_excluded_for_all(rel: str, special: bool, prune_rules: _PruneRules) -> bool:
-    """Prune `rel` only when NO check can select any descendant of `rel`.
+    """Prune `rel` only when NO rule (nor common) can select any descendant of `rel`.
 
-    Mirrors `ScanContext._is_selected` precedence per check independently via
-    on-demand combined-NFA reachability so one check's rules never cancel another's.
+    Mirrors `ScanContext._is_selected` precedence per rule independently via
+    on-demand combined-NFA reachability so one rule's rules never cancel another's.
     """
     common_exc = _pairs_for(prune_rules[1], "exc")
     common_inc = _pairs_for(prune_rules[3], "inc")
@@ -374,7 +371,7 @@ def _descend_dir(
         return
     if item.is_symlink() or outside or in_git:
         # Prune excluded directories (or gitignored symlinks) before descending
-        # only when no check can select any descendant inside them. Plain `.git`
+        # only when no rule can select any descendant inside them. Plain `.git`
         # directories skip the gitignore probe so explicit includes like
         # `.git/hooks/keep.py` (tier 2 overrides tier-5 gitignore) still work.
         if _dir_excluded_for_all(rel, special, state.prune_rules):
@@ -418,7 +415,9 @@ def load_scan_context(
 ) -> ScanContext:
     """Walk the target directory and build the shared ScanContext."""
     root = repo.resolve()
-    env = git_env or detect_git_environment(root, no_gitignore=False)
+    env = (
+        detect_git_environment(root, no_gitignore=False) if git_env is None else git_env
+    )
     try:
         root_stat = root.stat()
     except OSError as error:
@@ -426,26 +425,24 @@ def load_scan_context(
 
     layers = config.layers or [("", config)]
     layered = bool(config.layers)
-    names: list[tuple[str, str | None]] = [(n, None) for n in BUILTIN_CHECKS] + [
-        (f"custom:{n}", n) for n in config.custom_checks
-    ]
+    names = ["common", *config.sections]
     check_chains: list[tuple[_LayerRules, ...]] = []
     check_inc_chains: list[tuple[_LayerRules, ...]] = []
-    for label, cname in names:
+    for name in names:
         exc_layers: list[_LayerRules] = []
         inc_layers: list[_LayerRules] = []
         for base, cfg in layers:
-            inc, exc = _own_rules(cfg, layered, label, cname)
+            inc, exc = _own_rules(cfg, layered, name)
             exc_layers.append(_LayerRules(base, None, _spec(exc)))
             inc_layers.append(_LayerRules(base, _spec(inc), None))
         check_chains.append(tuple(exc_layers))
         check_inc_chains.append(tuple(inc_layers))
     common_chain = tuple(
-        _LayerRules(base, None, _spec(_own_rules(cfg, layered, "common", None)[1]))
+        _LayerRules(base, None, _spec(_own_rules(cfg, layered, "common")[1]))
         for base, cfg in layers
     )
     common_inc_chain = tuple(
-        _LayerRules(base, _spec(_own_rules(cfg, layered, "common", None)[0]), None)
+        _LayerRules(base, _spec(_own_rules(cfg, layered, "common")[0]), None)
         for base, cfg in layers
     )
     prune_rules: _PruneRules = (

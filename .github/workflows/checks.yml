@@ -10,6 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout rules snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: leavers/code-health
+          ref: 992bd49228a6401c79cc2dd9ec7697f280256394
+          path: .code-health/rules
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
       - name: Sync dependencies
         run: uv sync --locked
@@ -24,4 +31,4 @@ jobs:
       - name: Build package
         run: uv build
       - name: Self check
-        run: uv run --locked code-health check
+        run: uv run --project .code-health/rules --locked --no-dev --with-editable "$PWD" python -m code_health check --allow-rules

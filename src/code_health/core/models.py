@@ -1,32 +1,15 @@
-"""Shared result and custom-check types for all checks."""
+"""Shared result types for rule tasks."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Literal
-
-Category = Literal[
-    "function-size",
-    "file-size",
-    "complexity",
-    "nesting",
-    "parameters",
-    "scope-size",
-    "documentation",
-    "directory",
-    "docs",
-    "doc-length",
-    "dependency-cycle",
-    "broken-link",
-    "duplication",
-    "gtk-rules",
-    "parameter-sanity",
-]
+from typing import Any
 
 
 @dataclass(slots=True)
 class Blocker:
-    """A unified blocking finding produced by a built-in or custom check."""
+    """A blocking finding produced by a rule."""
 
     rule: str
     message: str
@@ -36,7 +19,7 @@ class Blocker:
     unit: str | None = None
     value: int | float | None = None
     limit: int | float | None = None
-    cycle_order: tuple[int, tuple[str, ...]] | None = None
+    order: tuple[int, tuple[str, ...]] | None = None
 
     def sort_key(self) -> tuple[str, int, int, str, str, str]:
         """Return a deterministic sort key across serial and parallel runs."""
@@ -72,7 +55,7 @@ class Blocker:
 
 @dataclass(slots=True)
 class Coverage:
-    """Parse coverage for the files inspected by a check."""
+    """Parse coverage for the files inspected by a rule."""
 
     languages: dict[str, dict[str, int]] = field(default_factory=dict)
     missing: list[str] = field(default_factory=list)
@@ -91,32 +74,82 @@ class Coverage:
         }
 
 
+def _merge_coverage(results: list[Result]) -> Coverage | None:
+    """Sum per-language counts and deduplicate missing paths across results."""
+    present = [r.coverage for r in results if r.coverage is not None]
+    if not present:
+        return None
+    languages: dict[str, dict[str, int]] = {}
+    missing: list[str] = []
+    for cov in present:
+        for language, bucket in cov.languages.items():
+            merged = languages.setdefault(language, {"files": 0, "missing": 0})
+            for key, count in bucket.items():
+                merged[key] = merged.get(key, 0) + count
+        missing.extend(cov.missing)
+    return Coverage(
+        languages=languages,
+        missing=list(dict.fromkeys(missing)),
+    )
+
+
 @dataclass(slots=True)
-class CheckResult:
-    """Output of one built-in or custom check."""
+class Result:
+    """Output of one rule task.
+
+    ``reducer`` accepts ``(ctx, own, children) -> Result``. Its ``ctx``
+    parameter is typed as ``Any`` here to avoid a ``core <-> rules`` package
+    cycle; rule callbacks annotate it as ``Context[T]``.
+    """
 
     blockers: list[Blocker] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     coverage: Coverage | None = None
     incomplete: bool = False
+    data: Any = None
+    reducer: Callable[[Any, Result, list[Result]], Result] | None = None
+
+    @classmethod
+    def merge(cls, results: Iterable[Result]) -> Result:
+        """Combine blockers, notes, errors, incomplete flag, and coverage.
+
+        Task payloads (``data``) and ``reducer`` callbacks are dropped.
+        """
+        items = list(results)
+        blockers: list[Blocker] = []
+        notes: list[str] = []
+        errors: list[str] = []
+        incomplete = False
+        for item in items:
+            blockers.extend(item.blockers)
+            notes.extend(item.notes)
+            errors.extend(item.errors)
+            if item.incomplete:
+                incomplete = True
+        return cls(
+            blockers=blockers,
+            notes=notes,
+            errors=errors,
+            coverage=_merge_coverage(items),
+            incomplete=incomplete,
+        )
 
     def sorted_blockers(self) -> list[Blocker]:
         """Return blockers sorted deterministically.
 
-        Blockers with an explicit ``cycle_order`` sort after regular blockers
-        by ``(cycle-set cardinality, sorted package names)`` across languages;
-        all other blockers keep their standard ``sort_key()`` order.
+        Blockers with an explicit ``order`` sort after regular blockers by
+        ``order``; all other blockers keep their standard ``sort_key()`` order.
         """
         regular = sorted(
-            (b for b in self.blockers if b.cycle_order is None),
+            (b for b in self.blockers if b.order is None),
             key=lambda item: item.sort_key(),
         )
-        ordered_cycles = sorted(
-            (b for b in self.blockers if b.cycle_order is not None),
-            key=lambda item: item.cycle_order or (0, ()),
+        ordered = sorted(
+            (b for b in self.blockers if b.order is not None),
+            key=lambda item: item.order or (0, ()),
         )
-        return regular + ordered_cycles
+        return regular + ordered
 
     def to_dict(self) -> dict[str, object]:
         """Return the JSON-compatible form."""
@@ -128,21 +161,3 @@ class CheckResult:
         if self.coverage is not None:
             result["coverage"] = self.coverage.to_dict()
         return result
-
-
-@dataclass(slots=True)
-class CustomCheck:
-    """Validated configuration for one [custom-checks.<name>] entry."""
-
-    name: str
-    command: list[str]
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    timeout: float = 60.0
-    options: dict[str, object] = field(default_factory=dict)
-    enabled: bool = True
-
-
-def blocker_id(rule: str, path: str, unit: str | None = None) -> str:
-    """Build a stable identifier for deduplication or reporting."""
-    return f"{rule}|{path}|{unit or '-'}"

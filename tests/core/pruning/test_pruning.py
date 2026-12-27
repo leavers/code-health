@@ -11,9 +11,9 @@ import pytest
 
 from code_health.core.config import load_config, parse_config
 from code_health.core.context import ScanContext, load_scan_context
-from code_health.preflight import detect_git_environment
+from code_health.paths.git import detect_git_environment
 
-from ..test_context import _repo_with_external_symlink
+from ..test_context import OPTIONS, _repo_with_external_symlink
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +55,7 @@ def _scan_recording_scandir(
         mp.setattr(os, "scandir", spy_scandir)
         ctx = load_scan_context(
             repo,
-            load_config(repo),
+            load_config(repo, OPTIONS),
             detect_git_environment(repo, no_gitignore=no_gitignore),
         )
     return ctx, visited
@@ -74,9 +74,9 @@ def _assert_external_symlink_not_descended(
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", guarded_scandir)
-    cfg = load_config(repo)
+    cfg = load_config(repo, OPTIONS)
     ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
-    return ctx.files_for("dependency-direction")
+    return ctx.files_for("alpha-rule")
 
 
 def _assert_r13_section(
@@ -85,16 +85,16 @@ def _assert_r13_section(
     (repo / ".code-health.toml").write_text(
         case.root_toml.replace("[common]", f"[{section}]"), encoding="utf-8"
     )
-    cfg = load_config(repo)
+    cfg = load_config(repo, OPTIONS)
     ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
-    selected = ctx.files_for("dependency-direction")
+    selected = ctx.files_for("alpha-rule")
     assert ("sub/a/external/sub.py" in selected) == case.must_select_sub_py
 
     if case.must_descend:
         ctx, visited = _scan_recording_scandir(repo, monkeypatch)
         assert repo / "sub/a/external" in visited
         assert (
-            "sub/a/external/sub.py" in ctx.files_for("dependency-direction")
+            "sub/a/external/sub.py" in ctx.files_for("alpha-rule")
         ) == case.must_select_sub_py
         return
 
@@ -118,7 +118,10 @@ def test_ignored_external_dir_symlink_pruned_before_descent(
     target = repo / "flatpak" / ".flatpak-builder"
     target.symlink_to(outside, target_is_directory=True)
 
-    data: dict[str, object] = {"parameter-sanity": {"includes": ["src/**/*.py"]}}
+    data: dict[str, object] = {
+        "beta-rule": {"includes": ["src/**/*.py"]},
+        "alpha-rule": {},
+    }
     if ignore_kind == "gitignore-name":
         (repo / ".gitignore").write_text(".flatpak-builder\n", encoding="utf-8")
     elif ignore_kind == "gitignore-dir":
@@ -137,18 +140,13 @@ def test_ignored_external_dir_symlink_pruned_before_descent(
 
     monkeypatch.setattr(os, "scandir", guarded_scandir)
     ctx = load_scan_context(
-        repo, parse_config(data), detect_git_environment(repo, no_gitignore=False)
+        repo, parse_config(data, OPTIONS), detect_git_environment(repo, False)
     )
-    assert ctx.files_for("parameter-sanity") == ["src/main.py"]
-    expected_readability = (
-        ["src/main.py"]
-        if ignore_kind == "excludes"
-        else [
-            ".gitignore",
-            "src/main.py",
-        ]
+    assert ctx.files_for("beta-rule") == ["src/main.py"]
+    expected_alpha = (
+        ["src/main.py"] if ignore_kind == "excludes" else [".gitignore", "src/main.py"]
     )
-    assert ctx.files_for("readability") == expected_readability
+    assert ctx.files_for("alpha-rule") == expected_alpha
 
 
 def test_external_symlink_not_followed_when_includes_target_other_dirs(
@@ -175,9 +173,9 @@ def test_external_symlink_not_followed_when_includes_target_other_dirs(
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", guarded_scandir)
-    cfg = parse_config({"parameter-sanity": {"includes": ["src/**/*.zig"]}})
+    cfg = parse_config({"beta-rule": {"includes": ["src/**/*.zig"]}}, OPTIONS)
     ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
-    assert ctx.files_for("parameter-sanity") == ["src/main.zig"]
+    assert ctx.files_for("beta-rule") == ["src/main.zig"]
 
 
 def test_worktree_info_exclude_prunes_external_symlink(
@@ -228,9 +226,11 @@ def test_worktree_info_exclude_prunes_external_symlink(
 
     monkeypatch.setattr(os, "scandir", guarded_scandir)
     ctx = load_scan_context(
-        worktree, parse_config({}), detect_git_environment(worktree, no_gitignore=False)
+        worktree,
+        parse_config({"alpha-rule": {}}, OPTIONS),
+        detect_git_environment(worktree, no_gitignore=False),
     )
-    assert ".meerkat/rules/data.txt" not in ctx.files_for("readability")
+    assert ".meerkat/rules/data.txt" not in ctx.files_for("alpha-rule")
 
 
 @pytest.mark.parametrize("pattern", ["/[ab]/main.py", "a/main.py", "a/**/*.py"])
@@ -247,7 +247,7 @@ def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
     (repo / "sub" / "a" / "main.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "sub" / "external").symlink_to(outside, target_is_directory=True)
     (repo / "sub" / ".code-health.toml").write_text(
-        f'[dependency-direction]\nincludes = ["{pattern}"]\n',
+        f'[alpha-rule]\nincludes = ["{pattern}"]\n',
         encoding="utf-8",
     )
 
@@ -256,15 +256,12 @@ def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
     ) == ["sub/a/main.py"]
 
 
-@pytest.mark.parametrize("nested_target", ["common", "dependency-direction"])
+@pytest.mark.parametrize("nested_target", ["common", "alpha-rule"])
 def test_nested_excludes_prune_external_symlink_under_wildcard_includes(
     tmp_path: Path, monkeypatch, nested_target: str
 ) -> None:
     repo, _outside = _repo_with_external_symlink(tmp_path)
 
-    # R7 P1-01 exact reproduction: `a/**/*.py` include root is `sub/a` so
-    # `_include_touches_dir("sub/a/external", ("sub/a",))` is True; only
-    # `_dir_excluded_for_all` prevents descending into `sub/a/external`.
     sub_toml = f"[{nested_target}]\n" + (
         'excludes = ["a/external/"]\n'
         if nested_target == "common"
@@ -309,7 +306,7 @@ def test_nonrecursive_includes_do_not_descend_excluded_external_symlink(
     _write_config_layers(
         repo,
         '[common]\nexcludes = ["sub/a/external/"]\n'
-        f"[dependency-direction]\nincludes = {include_list}\n",
+        f"[alpha-rule]\nincludes = {include_list}\n",
     )
     assert _assert_external_symlink_not_descended(
         repo, monkeypatch, "sub/a/external"
@@ -324,7 +321,7 @@ def test_mixed_positive_and_negated_includes_do_not_keep_excluded_symlink_alive(
     _write_config_layers(
         repo,
         '[common]\nexcludes = ["sub/a/external/"]\n'
-        "[dependency-direction]\n"
+        "[alpha-rule]\n"
         'includes = ["sub/a/*.py", "!sub/a/external/**"]\n',
     )
     assert _assert_external_symlink_not_descended(
@@ -382,8 +379,6 @@ def test_unreadable_external_symlink_is_not_descended(
     _write_config_layers(repo, root_toml, sub_toml)
 
     files = _assert_external_symlink_not_descended(repo, monkeypatch, "sub/a/external")
-    # None of these configurations can select any file inside sub/a/external,
-    # and traversal must never raise PermissionError (exit 4) on it.
     expected_sub_a = ["sub/a/main.py"] if "excludes" in root_toml or sub_toml else []
     assert [p for p in files if p.startswith("sub/a/")] == expected_sub_a
 
@@ -445,7 +440,7 @@ def test_r13_pruning_safety_and_precision(
     repo, _outside = _repo_with_external_symlink(tmp_path)
     _write_config_layers(repo, case.root_toml, case.sub_toml)
 
-    for section in ("common", "dependency-direction"):
+    for section in ("common", "alpha-rule"):
         _assert_r13_section(repo, monkeypatch, section, case)
 
 
@@ -464,13 +459,13 @@ def test_r13_pruning_safety_and_precision(
         ),
         pytest.param(
             _R14RegressionCase(
-                '[dependency-direction]\nincludes = ["sub/a/**/*.py"]\n',
-                '[dependency-direction]\nincludes = ["!sub/a/**/*.py"]\n',
+                '[alpha-rule]\nincludes = ["sub/a/**/*.py"]\n',
+                '[alpha-rule]\nincludes = ["!sub/a/**/*.py"]\n',
                 "sub/a/external",
                 (),
                 ["sub/a/external/sub.py", "sub/a/main.py"],
             ),
-            id="cross-layer-check-include-negation-same-regex",
+            id="cross-layer-rule-include-negation-same-regex",
         ),
         pytest.param(
             _R14RegressionCase(
@@ -484,8 +479,8 @@ def test_r13_pruning_safety_and_precision(
         ),
         pytest.param(
             _R14RegressionCase(
-                '[dependency-direction]\nexcludes = ["a/**/*.py"]\n',
-                '[dependency-direction]\nincludes = ["a/**/*.py"]\n',
+                '[alpha-rule]\nexcludes = ["a/**/*.py"]\n',
+                '[alpha-rule]\nincludes = ["a/**/*.py"]\n',
                 "sub/a/external",
                 (),
                 ["sub/a/external/sub.py", "sub/a/main.py"],
@@ -504,7 +499,7 @@ def test_r13_pruning_safety_and_precision(
         ),
         pytest.param(
             _R14RegressionCase(
-                '[dependency-direction]\nincludes = ["external[!x]*/main.py"]\n',
+                '[alpha-rule]\nincludes = ["external[!x]*/main.py"]\n',
                 None,
                 "external",
                 ("b/main.py",),
@@ -552,7 +547,7 @@ def test_r14_selection_and_descent_regressions(
 
     ctx, visited = _scan_recording_scandir(repo, monkeypatch)
     assert repo / case.link_rel in visited
-    assert ctx.files_for("dependency-direction") == case.expected
+    assert ctx.files_for("alpha-rule") == case.expected
 
 
 @pytest.mark.parametrize(
@@ -569,7 +564,7 @@ def test_r14_selection_and_descent_regressions(
             id="trailing-slash-dir-exclude-control",
         ),
         pytest.param(
-            '[dependency-direction]\nincludes = ["sub/**/*.py", "!sub/a/external"]\n',
+            '[alpha-rule]\nincludes = ["sub/**/*.py", "!sub/a/external"]\n',
             ["sub/a/main.py"],
             id="bare-dir-negated-include",
         ),
@@ -646,7 +641,7 @@ def test_hidden_files_and_triple_dot_under_external_symlink_not_pruned(
 
     ctx, visited = _scan_recording_scandir(repo, monkeypatch)
     assert repo / "sub/a/external" in visited
-    assert ctx.files_for("dependency-direction") == [
+    assert ctx.files_for("alpha-rule") == [
         "sub/a/external/.../keep.py",
         "sub/a/external/.dotdir/keep.py",
         "sub/a/external/.hidden.py",

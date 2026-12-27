@@ -1,173 +1,31 @@
-"""TOML configuration parsing and validation."""
+"""Generic TOML configuration parsing, layering, and validation."""
 
 from __future__ import annotations
 
-import json
-import math
-import posixpath
+import copy
 import re
 import tomllib
-from dataclasses import dataclass, field, fields, is_dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from code_health.core.errors import ConfigError
-from code_health.core.models import CustomCheck
 
 CONFIG_FILENAME = ".code-health.toml"
 LEGACY_CONFIG_FILENAME = "code-health.toml"
+LOCAL_RULES_PARTS = (".code-health", "rules")
+LOCAL_RULES_DIR_REL = ".code-health/rules"
 
-BUILTIN_CHECKS: tuple[str, ...] = (
-    "readability",
-    "parameter-sanity",
-    "comment-coverage",
-    "duplication",
-    "directory-structure",
-    "document-quality",
-    "dependency-direction",
-    "gtk-rules",
-)
 RESERVED_COMMANDS = frozenset({"check", "list", "common"})
+LEGACY_CUSTOM_KEYS = frozenset({"custom-checks", "custom_checks"})
 CHECK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-CUSTOM_CHECK_FIELDS = frozenset(
-    {"command", "includes", "excludes", "timeout", "options", "enabled"}
-)
-
-
-@dataclass(slots=True)
-class ReadabilityLimits:
-    """Readability thresholds for functions, files, and scopes."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    max_function_lines: int = 80
-    max_file_nonblank_lines: int = 1000
-    max_cognitive_complexity: int = 15
-    max_nesting_depth: int = 3
-    max_parameters: int = 4
-    max_if_branch_lines: int = 25
-    max_switch_branch_lines: int = 15
-    max_loop_lines: int = 25
-    max_handler_lines: int = 25
-
-
-@dataclass(slots=True)
-class ParameterSanityLimits:
-    """Internal declarations eligible for parameter checks."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class DirectoryStructureLimits:
-    """Bounds for code-file counts and directory exemptions."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    max_code_files: int = 6
-    included_files: list[str] = field(default_factory=list)
-    ignored_files: list[str] = field(default_factory=list)
-    count_excludes: list[str] = field(default_factory=list)
-    singleton_excludes: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class DocumentQualityLimits:
-    """README length and broken-link check settings."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    max_readme_units: int = 2000
-
-
-@dataclass(slots=True)
-class PackageCycleLimits:
-    """Per-language package cross-reference settings."""
-
-    package_cycles: bool = False
-    allow_cycles: list[list[str]] = field(default_factory=list)
-    ignore_cycles: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class ZigPackageCycleLimits(PackageCycleLimits):
-    """Zig package cycle settings."""
-
-    include_zig_tests: bool = False
-
-
-@dataclass(slots=True)
-class TypeScriptPackageCycleLimits(PackageCycleLimits):
-    """TypeScript package cycle settings."""
-
-    tsconfig: str = "tsconfig.json"
-
-
-@dataclass(slots=True)
-class DependencyDirectionLimits:
-    """Dependency graph configuration."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    ignore_cycles: list[str] = field(default_factory=list)
-    python: PackageCycleLimits = field(default_factory=PackageCycleLimits)
-    zig: ZigPackageCycleLimits = field(default_factory=ZigPackageCycleLimits)
-    typescript: TypeScriptPackageCycleLimits = field(
-        default_factory=TypeScriptPackageCycleLimits
-    )
-
-
-@dataclass(slots=True)
-class GtkRulesLimits:
-    """Parameters for the optional GTK/GObject rules check."""
-
-    configured: bool = False
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    forbid: list[str] = field(default_factory=list)
-    lint_rules: list[str] = field(default_factory=list)
-    ignore_rules: list[str] = field(default_factory=list)
-    canonical: str = (
-        "Create a GObject subclass with template.Common; put static layout in ui/*.blp."
-    )
-    refactor: str | None = None
-
-    @property
-    def is_enabled(self) -> bool:
-        """Return whether gtk-rules is configured and enabled."""
-        return self.configured and self.enabled
-
-
-@dataclass(slots=True)
-class DuplicationLimits:
-    """Duplicated-block thresholds and exclusions."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
-    min_lines: int = 6
-
-
-@dataclass(slots=True)
-class CommentCoverageLimits:
-    """Comment coverage settings."""
-
-    enabled: bool = True
-    includes: list[str] = field(default_factory=list)
-    excludes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class CommonOptions:
-    """Global path filters shared across all checks."""
+    """Global path filters shared across all rules."""
 
     includes: list[str] = field(default_factory=list)
     excludes: list[str] = field(
@@ -189,34 +47,16 @@ class CommonOptions:
 
 @dataclass(slots=True)
 class Config:
-    """Complete code-health configuration."""
+    """Complete generic code-health configuration."""
 
-    readability: ReadabilityLimits = field(default_factory=ReadabilityLimits)
-    parameter_sanity: ParameterSanityLimits = field(
-        default_factory=ParameterSanityLimits
-    )
-    comment_coverage: CommentCoverageLimits = field(
-        default_factory=CommentCoverageLimits
-    )
-    duplication: DuplicationLimits = field(default_factory=DuplicationLimits)
-    directory_structure: DirectoryStructureLimits = field(
-        default_factory=DirectoryStructureLimits
-    )
-    document_quality: DocumentQualityLimits = field(
-        default_factory=DocumentQualityLimits
-    )
-    dependency_direction: DependencyDirectionLimits = field(
-        default_factory=DependencyDirectionLimits
-    )
-    gtk_rules: GtkRulesLimits = field(default_factory=GtkRulesLimits)
     common: CommonOptions = field(default_factory=CommonOptions)
-    custom_checks: dict[str, CustomCheck] = field(default_factory=dict)
+    sections: dict[str, Any] = field(default_factory=dict)
     # Ordered per-directory config snapshots: (rel_dir_of_config, parsed Config).
     # Each Config holds merged options as seen from that config's directory;
     # pattern entries are kept in their original (unrebased) coordinate system.
     layers: list[tuple[str, Config]] = field(default_factory=list)
-    # Each layer snapshot carries its OWN unmerged (includes, excludes) per
-    # normalized section name (key `custom:<name>` for custom checks).
+    # Each layer snapshot carries its OWN unmerged (includes, excludes) keyed
+    # by `"common"` or the hyphenated manifest id.
     layer_rules: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
 
 
@@ -235,99 +75,38 @@ def _normalize_keys(value: Any) -> Any:
     return result
 
 
-def _positive(value: int | float, name: str) -> None:
-    """Require a positive finite number."""
-    if not math.isfinite(value) or value <= 0:
-        raise ConfigError(f"{name} must be a positive number")
-
-
 def _validate_patterns(patterns: list[str], path: str) -> None:
     """Reject empty or whitespace-only glob patterns."""
     if any(not pattern.strip() for pattern in patterns):
         raise ConfigError(f"{path} entries must be non-empty")
 
 
-def _validate_allow_cycles(entries: list[list[str]], path: str) -> None:
-    """Validate allow-cycles entries (length >= 2, non-empty, no duplicates)."""
-    for index, entry in enumerate(entries):
-        if len(entry) < 2:
-            raise ConfigError(f"{path} entries must contain at least 2 packages")
-        seen: set[str] = set()
-        for pkg in entry:
-            stripped = pkg.strip()
-            if not stripped:
-                raise ConfigError(f"{path}[{index}] entries must be non-empty strings")
-            normalized = posixpath.normpath(stripped)
-            if normalized in seen:
-                raise ConfigError(
-                    f"{path}[{index}] contains duplicate package {normalized!r}"
-                )
-            seen.add(normalized)
+def _validate_section_patterns(obj: Any, name: str) -> None:
+    """Validate optional includes/excludes lists on a parsed settings object."""
+    for field_name in ("includes", "excludes"):
+        value = getattr(obj, field_name, None)
+        if isinstance(value, list):
+            _validate_patterns(value, f"{name}.{field_name}")
 
 
-def _validate_config(config: Config) -> None:
-    """Validate cross-field and range constraints not covered by types."""
-    readability = config.readability
-    for name in (
-        "max_function_lines",
-        "max_file_nonblank_lines",
-        "max_cognitive_complexity",
-        "max_nesting_depth",
-        "max_parameters",
-        "max_if_branch_lines",
-        "max_switch_branch_lines",
-        "max_loop_lines",
-        "max_handler_lines",
-    ):
-        _positive(getattr(readability, name), f"readability.{name}")
-
-    if config.duplication.min_lines < 2:
-        raise ConfigError("duplication.min_lines must be at least 2")
-    _positive(
-        config.directory_structure.max_code_files,
-        "directory-structure.max_code_files",
-    )
-    _positive(
-        config.document_quality.max_readme_units,
-        "document-quality.max_readme_units",
-    )
-
-    for section in BUILTIN_CHECKS:
-        obj = getattr(config, section.replace("-", "_"))
-        _validate_patterns(obj.includes, f"{section}.includes")
-        _validate_patterns(obj.excludes, f"{section}.excludes")
-    _validate_patterns(config.common.includes, "common.includes")
-    _validate_patterns(config.common.excludes, "common.excludes")
-
-    gtk = config.gtk_rules
-    if not gtk.canonical.strip():
-        raise ConfigError("gtk-rules.canonical must be a non-empty string")
-    if gtk.refactor is not None and not gtk.refactor.strip():
-        raise ConfigError("gtk-rules.refactor must be a non-empty string")
-    _validate_patterns(gtk.lint_rules, "gtk-rules.lint_rules")
-    _validate_patterns(gtk.ignore_rules, "gtk-rules.ignore_rules")
-
-    ds = config.directory_structure
-    for name in (
-        "included_files",
-        "ignored_files",
-        "count_excludes",
-        "singleton_excludes",
-    ):
-        _validate_patterns(getattr(ds, name), f"directory-structure.{name}")
-
-    _validate_dependency_direction(config.dependency_direction)
-
-
-def _validate_dependency_direction(dd: DependencyDirectionLimits) -> None:
-    """Validate dependency-direction per-language package cycle settings."""
-    for lang in _DEP_LANG_SECTIONS:
-        _validate_allow_cycles(
-            getattr(dd, lang).allow_cycles,
-            f"dependency-direction.{lang}.allow-cycles",
+def _validate_top_level_key(key: str) -> None:
+    """Reject reserved, legacy, or malformed top-level section names."""
+    if key in LEGACY_CUSTOM_KEYS:
+        raise ConfigError(
+            f"{key} is no longer supported; migrate custom checks to rule packages"
         )
-    if not dd.typescript.tsconfig.strip():
-        raise ConfigError("dependency-direction.typescript.tsconfig must be non-empty")
+    if key in RESERVED_COMMANDS and key != "common":
+        raise ConfigError(f"configuration section {key!r} uses a reserved command name")
+    if key != "common" and not CHECK_NAME_RE.fullmatch(key):
+        raise ConfigError(f"invalid configuration section name {key!r}")
+
+
+def _require_dataclass_options(name: str, cls: Any) -> None:
+    """Ensure an options registry entry is a dataclass type."""
+    if not isinstance(cls, type) or not is_dataclass(cls):
+        raise ConfigError(
+            f"options registry entry for {name!r} must be a dataclass type"
+        )
 
 
 def _coerce(value: Any, expected: Any, path: str) -> Any:
@@ -393,11 +172,7 @@ def _build(cls: type[Any], data: Any, path: str) -> Any:
     if not isinstance(data, dict):
         raise ConfigError(f"{path} must be a table")
     hints = get_type_hints(cls)
-    known = {
-        item.name
-        for item in fields(cls)
-        if not (cls is GtkRulesLimits and item.name == "configured")
-    }
+    known = {item.name for item in fields(cls)}
     for key in data:
         if key not in known:
             raise ConfigError(f"unknown configuration key {path}.{key}")
@@ -409,89 +184,123 @@ def _build(cls: type[Any], data: Any, path: str) -> Any:
     return cls(**values)
 
 
-def _parse_custom_check(name: str, raw: Any) -> CustomCheck:
-    """Validate one [custom-checks.<name>] table."""
-    if not CHECK_NAME_RE.fullmatch(name):
-        raise ConfigError(f"invalid custom check name {name!r}")
-    if name in BUILTIN_CHECKS:
-        raise ConfigError(f"custom check {name!r} collides with built-in check")
-    if name in RESERVED_COMMANDS:
-        raise ConfigError(f"custom check {name!r} uses a reserved command name")
-    if not isinstance(raw, dict):
-        raise ConfigError(f"custom-checks.{name} must be a table")
-    for key in raw:
-        if key not in CUSTOM_CHECK_FIELDS:
-            raise ConfigError(f"unknown configuration key custom-checks.{name}.{key}")
-    if "command" not in raw:
-        raise ConfigError(f"custom-checks.{name}.command is required")
-
-    command = _coerce(raw["command"], list[str], f"custom-checks.{name}.command")
-    if not command or not command[0].strip():
-        raise ConfigError(f"custom-checks.{name}.command must be a non-empty array")
-    includes = _coerce(
-        raw.get("includes", []), list[str], f"custom-checks.{name}.includes"
-    )
-    excludes = _coerce(
-        raw.get("excludes", []), list[str], f"custom-checks.{name}.excludes"
-    )
-    _validate_patterns(includes, f"custom-checks.{name}.includes")
-    _validate_patterns(excludes, f"custom-checks.{name}.excludes")
-    timeout = _coerce(raw.get("timeout", 60.0), float, f"custom-checks.{name}.timeout")
-    _positive(timeout, f"custom-checks.{name}.timeout")
-    enabled = _coerce(raw.get("enabled", True), bool, f"custom-checks.{name}.enabled")
-    options = raw.get("options", {})
-    if not isinstance(options, dict):
-        raise ConfigError(f"custom-checks.{name}.options must be a table")
-    try:
-        json.dumps(options, allow_nan=False)
-    except (TypeError, ValueError) as error:
-        raise ConfigError(
-            f"custom-checks.{name}.options must be JSON-encodable: {error}"
-        ) from error
-    return CustomCheck(
-        name=name,
-        command=command,
-        includes=includes,
-        excludes=excludes,
-        timeout=timeout,
-        options=dict(options),
-        enabled=enabled,
-    )
+def _default_common_dict() -> dict[str, Any]:
+    """Return a fresh normalized dict of default CommonOptions values."""
+    defaults = CommonOptions()
+    return {
+        "includes": list(defaults.includes),
+        "excludes": list(defaults.excludes),
+    }
 
 
-def _parse_custom_checks(raw: Any) -> dict[str, CustomCheck]:
-    """Validate the [custom-checks] table while preserving check and option names."""
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ConfigError("custom-checks must be a table")
-    checks: dict[str, CustomCheck] = {}
-    for name, table in raw.items():
-        if not isinstance(name, str) or name in checks:
-            raise ConfigError(f"duplicate custom check {name!r}")
-        checks[name] = _parse_custom_check(name, table)
-    return checks
+def _merge_common(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+    """Merge [common] tables by concatenating includes and excludes."""
+    merged = dict(parent)
+    for key, value in child.items():
+        if key in ("includes", "excludes") and isinstance(value, list):
+            prior = merged.get(key)
+            merged[key] = [*(prior if isinstance(prior, list) else []), *value]
+        else:
+            merged[key] = value
+    return merged
 
 
-def parse_config(data: dict[str, Any]) -> Config:
-    """Parse and validate a decoded TOML document."""
+def _merge_rule_section(
+    cls: type[Any], parent: dict[str, Any], child: dict[str, Any], name: str
+) -> dict[str, Any]:
+    """Merge one rule's normalized section using its optional `merge` hook."""
+    merge_hook = getattr(cls, "merge", None)
+    if callable(merge_hook):
+        merged = merge_hook(copy.deepcopy(parent), copy.deepcopy(child))
+        if not isinstance(merged, dict):
+            raise ConfigError(f"config.{name}.merge must return a table")
+        return merged
+    return _merge_common(parent, child)
+
+
+def _build_rule_section(name: str, cls: type[Any], raw_section: Any) -> Any:
+    """Build and validate one rule's settings dataclass from a normalized table."""
+    _require_dataclass_options(name, cls)
+    obj = _build(cls, raw_section, f"config.{name}")
+    _validate_section_patterns(obj, name)
+    validate = getattr(obj, "validate", None)
+    if callable(validate):
+        validate()
+    return obj
+
+
+def _disabled_section(name: str, cls: type[Any]) -> Any:
+    """Build a disabled placeholder for a nested-only rule outside its subtree."""
+    _require_dataclass_options(name, cls)
+    field_names = {item.name for item in fields(cls)}
+    if "enabled" in field_names:
+        return cls(enabled=False)
+    return cls()
+
+
+def _normalize_document(
+    data: dict[str, Any], base: str, options: Mapping[str, type[Any]]
+) -> dict[str, Any]:
+    """Validate top-level keys, normalize section contents, and run `prepare`."""
     if not isinstance(data, dict):
         raise ConfigError("configuration root must be a table")
-    raw_copy = dict(data)
-    raw_custom = raw_copy.pop("custom-checks", None)
-    if "custom_checks" in raw_copy:
-        if raw_custom is not None:
-            raise ConfigError("duplicate configuration key custom-checks")
-        raw_custom = raw_copy.pop("custom_checks")
+    normalized: dict[str, Any] = {}
+    for key, value in data.items():
+        if not isinstance(key, str):
+            raise ConfigError(f"invalid configuration section name {key!r}")
+        _validate_top_level_key(key)
+        if key != "common" and key not in options:
+            raise ConfigError(f"unknown configuration key config.{key}")
+        if not isinstance(value, dict):
+            raise ConfigError(f"config.{key} must be a table")
+        section = _normalize_keys(value)
+        if key != "common":
+            cls = options[key]
+            _require_dataclass_options(key, cls)
+            prepare = getattr(cls, "prepare", None)
+            if callable(prepare):
+                prepare(section, base)
+        normalized[key] = section
+    return normalized
 
-    normalized = _normalize_keys(raw_copy)
-    _resolve_layer_dep_paths(normalized, "")
-    has_gtk = "gtk_rules" in normalized
-    config = _build(Config, normalized, "config")
-    config.gtk_rules.configured = has_gtk
-    config.custom_checks = _parse_custom_checks(raw_custom)
-    _validate_config(config)
-    return config
+
+def _build_config_from_raw(
+    raw: dict[str, Any],
+    options: Mapping[str, type[Any]],
+    declared_order: list[str] | None = None,
+) -> Config:
+    """Construct and validate a Config from a normalized prepared table."""
+    common_raw = raw.get("common")
+    common = (
+        _build(CommonOptions, common_raw, "config.common")
+        if common_raw is not None
+        else CommonOptions()
+    )
+    _validate_section_patterns(common, "common")
+
+    sections: dict[str, Any] = {}
+    order = (
+        declared_order
+        if declared_order is not None
+        else [k for k in raw if k != "common"]
+    )
+    for name in order:
+        if name in raw:
+            sections[name] = _build_rule_section(name, options[name], raw[name])
+    return Config(common=common, sections=sections)
+
+
+def parse_config(
+    data: dict[str, Any], options: Mapping[str, type[Any]] | None = None
+) -> Config:
+    """Parse and validate a decoded TOML document against an options registry.
+
+    ``options`` maps hyphenated rule ids to their settings dataclass types.
+    Absent rule sections are omitted from ``Config.sections``.
+    """
+    registry = options if options is not None else {}
+    normalized = _normalize_document(data, "", registry)
+    return _build_config_from_raw(normalized, registry)
 
 
 def _read_toml_file(path: Path) -> dict[str, Any]:
@@ -506,113 +315,24 @@ def _read_toml_file(path: Path) -> dict[str, Any]:
     return data
 
 
-# Pattern-list fields merged by concatenation (later / deeper patterns win,
-# and gitignore `!` negations can re-include earlier entries). Non-pattern lists
-# and scalars are overridden by child configs.
-_PATTERN_LIST_FIELDS: frozenset[str] = frozenset(
-    {
-        "includes",
-        "excludes",
-        "ignore_cycles",
-        "forbid",
-        "lint_rules",
-        "ignore_rules",
-        "included_files",
-        "ignored_files",
-        "count_excludes",
-        "singleton_excludes",
-    }
-)
-
-
-_DEP_LANG_SECTIONS: frozenset[str] = frozenset({"python", "zig", "typescript"})
-
-
-def _is_pattern_field(key: str, value: Any) -> bool:
-    """Return whether a normalized TOML key holds gitignore-style patterns."""
-    return key in _PATTERN_LIST_FIELDS and isinstance(value, list)
-
-
-def _is_section_name(key: str) -> bool:
-    """Return whether a key is a (normalized) built-in section name."""
-    return key == "common" or key.replace("-", "_") in {
-        name.replace("-", "_") for name in BUILTIN_CHECKS
-    }
-
-
-def _merge_allow_cycles(parent: list[Any], child: list[Any]) -> list[Any]:
-    """Merge allow-cycles lists by unordered-set union preserving order."""
-    merged: list[Any] = []
-    seen: set[tuple[str, ...]] = set()
-    for entry in (*parent, *child):
-        if not isinstance(entry, list) or not all(isinstance(p, str) for p in entry):
-            merged.append(entry)
-            continue
-        key = tuple(sorted(set(entry)))
-        if key in seen:
-            continue
-        seen.add(key)
-        merged.append(list(key))
-    return merged
-
-
-def _merge_section_entry(prior: Any, key: str, value: Any, *, mode: str) -> Any:
-    """Merge one key/value inside a section mapping according to mode."""
-    if mode == "dep" and key in _DEP_LANG_SECTIONS and isinstance(value, dict):
-        return _merge_section(
-            prior if isinstance(prior, dict) else {}, value, mode="dep_lang"
-        )
-    if mode == "dep_lang" and key == "allow_cycles" and isinstance(value, list):
-        return _merge_allow_cycles(prior if isinstance(prior, list) else [], value)
-    if _is_pattern_field(key, value):
-        return [*(prior if isinstance(prior, list) else []), *value]
-    return value
-
-
-def _merge_section(
-    parent: dict[str, Any], child: dict[str, Any], *, mode: str = ""
-) -> dict[str, Any]:
-    """Merge one section mapping (pattern lists concatenate; scalars override)."""
-    merged = dict(parent)
-    for key, value in child.items():
-        merged[key] = _merge_section_entry(merged.get(key), key, value, mode=mode)
-    return merged
-
-
-def _merge_layer(
-    parent: dict[str, Any], child: dict[str, Any], is_root: bool
-) -> dict[str, Any]:
-    """Merge normalized raw tables (except custom-checks names) across layers."""
-    merged = dict(parent)
-    for key, value in child.items():
-        if key in ("custom-checks", "custom_checks"):
-            if not is_root:
-                raise ConfigError(
-                    f"{key} is only allowed in the root {CONFIG_FILENAME}"
-                )
-            merged["custom-checks"] = value
-        elif (key == "common" or _is_section_name(key)) and isinstance(value, dict):
-            prior = merged.get(key)
-            mode = "dep" if key == "dependency_direction" else ""
-            merged[key] = _merge_section(
-                prior if isinstance(prior, dict) else {}, value, mode=mode
-            )
-        else:
-            merged[key] = value
-    return merged
+def _is_ignored_config_path(parts: tuple[str, ...]) -> bool:
+    """Return whether a relative config path lies inside .git or .code-health/rules."""
+    return ".git" in parts or parts[:2] == LOCAL_RULES_PARTS
 
 
 def _collect_config_files(repo: Path) -> list[tuple[str, Path]]:
     """Find .code-health.toml files and reject legacy code-health.toml names."""
     found: list[tuple[str, Path]] = []
     for path in sorted(repo.rglob(CONFIG_FILENAME)):
-        if not path.is_file() or ".git" in path.relative_to(repo).parts:
+        if not path.is_file() or _is_ignored_config_path(path.relative_to(repo).parts):
             continue
         rel_dir = path.parent.relative_to(repo).as_posix()
         found.append(("" if rel_dir == "." else rel_dir, path))
 
     for legacy in sorted(repo.rglob(LEGACY_CONFIG_FILENAME)):
-        if not legacy.is_file() or ".git" in legacy.relative_to(repo).parts:
+        if not legacy.is_file() or _is_ignored_config_path(
+            legacy.relative_to(repo).parts
+        ):
             continue
         rel = legacy.relative_to(repo).as_posix()
         rel_dir = PurePosixPath(rel).parent.as_posix()
@@ -625,154 +345,177 @@ def _collect_config_files(repo: Path) -> list[tuple[str, Path]]:
     return found
 
 
+def configured_names(directory: Path) -> tuple[str, ...]:
+    """Return all declared hyphenated rule ids across root and nested configs.
+
+    Preserves declaration order across ``(depth, rel_dir)`` without importing
+    any rule modules. Rejects legacy ``code-health.toml`` and invalid section
+    names, and ignores ``.git`` and ``.code-health/rules``.
+    """
+    root = directory.resolve()
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for _rel_dir, path in _collect_config_files(root):
+        data = _read_toml_file(path)
+        for key, value in data.items():
+            if not isinstance(key, str):
+                raise ConfigError(f"{path}: invalid configuration section name {key!r}")
+            _validate_top_level_key(key)
+            if not isinstance(value, dict):
+                raise ConfigError(f"{path}: config.{key} must be a table")
+            if key != "common" and key not in seen:
+                seen.add(key)
+                ordered.append(key)
+    return tuple(ordered)
+
+
+def _merge_layer(
+    parent: dict[str, Any],
+    child: dict[str, Any],
+    options: Mapping[str, type[Any]],
+) -> dict[str, Any]:
+    """Merge normalized prepared tables across config layers."""
+    merged = dict(parent)
+    for key, value in child.items():
+        if key == "common":
+            prior = merged.get("common")
+            merged["common"] = _merge_common(
+                prior if isinstance(prior, dict) else {}, value
+            )
+            continue
+        if key in merged:
+            merged[key] = _merge_rule_section(options[key], merged[key], value, key)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def _raw_rules(raw: dict[str, Any]) -> dict[str, tuple[list[str], list[str]]]:
-    """Extract this layer's own (includes, excludes) per section before merging."""
+    """Extract this layer's own (includes, excludes) per hyphenated section id."""
     delta: dict[str, tuple[list[str], list[str]]] = {}
     for section_key, section_val in raw.items():
         if not isinstance(section_val, dict):
             continue
-        if section_key == "common" or _is_section_name(section_key):
-            norm_key = section_key.replace("-", "_")
-            inc = section_val.get("includes", [])
-            exc = section_val.get("excludes", [])
-            delta[norm_key] = (list(inc), list(exc))
-    if isinstance(raw.get("custom-checks"), dict):
-        for name, table in raw["custom-checks"].items():
-            if isinstance(table, dict):
-                delta[f"custom:{name}"] = (
-                    list(table.get("includes", [])),
-                    list(table.get("excludes", [])),
-                )
+        inc = section_val.get("includes", [])
+        exc = section_val.get("excludes", [])
+        delta[section_key] = (
+            list(inc) if isinstance(inc, list) else [],
+            list(exc) if isinstance(exc, list) else [],
+        )
     return delta
 
 
-def _normalize_layer_raw(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalize section/field keys while keeping custom check names verbatim."""
-    custom = {k: raw.pop(k) for k in ("custom-checks", "custom_checks") if k in raw}
-    normalized = _normalize_keys(raw)
-    if "custom-checks" in custom:
-        normalized["custom-checks"] = custom["custom-checks"]
-    elif "custom_checks" in custom:
-        normalized["custom-checks"] = custom["custom_checks"]
-    return normalized
+def _declared_order(raw_by_base: dict[str, dict[str, Any]]) -> list[str]:
+    """Collect unique rule ids in breadth-first declaration order."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
+        for key in raw_by_base[base]:
+            if key != "common" and key not in seen:
+                seen.add(key)
+                ordered.append(key)
+    return ordered
 
 
-def _resolve_dep_path(raw_path: str, rel_dir: str, label: str) -> str:
-    """Resolve a relative package or tsconfig path against its config directory."""
-    stripped = raw_path.strip()
-    if not stripped or posixpath.isabs(stripped) or stripped.startswith("/"):
-        raise ConfigError(f"{label} path {raw_path!r} must be relative and non-empty")
-    resolved = posixpath.normpath(
-        posixpath.join(rel_dir, stripped) if rel_dir else stripped
+def _chain_raw_for(
+    base: str,
+    raw_by_base: dict[str, dict[str, Any]],
+    options: Mapping[str, type[Any]],
+) -> dict[str, Any]:
+    """Return merged raw config along the root-to-base ancestor chain."""
+    chain: dict[str, Any] = {}
+    root_common = raw_by_base.get("", {}).get("common")
+    if root_common is None or "excludes" not in root_common:
+        chain["common"] = _default_common_dict()
+    prefixes = (
+        [""]
+        if not base
+        else [
+            "",
+            *("/".join(base.split("/")[:i]) for i in range(1, base.count("/") + 2)),
+        ]
     )
-    if resolved == ".." or resolved.startswith(("../", "/")):
-        raise ConfigError(f"{label} path {raw_path!r} escapes repository root")
-    return resolved
+    for prefix in prefixes:
+        if prefix in raw_by_base:
+            chain = _merge_layer(chain, raw_by_base[prefix], options)
+    return chain
 
 
-def _resolve_allow_cycles(entries: list[Any], rel_dir: str, label: str) -> list[Any]:
-    """Validate and resolve one layer's allow-cycles entries to repo-relative form."""
-    resolved: list[Any] = []
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, list):
-            resolved.append(entry)
+def _layer_with_rules(
+    base: str,
+    raw_by_base: dict[str, dict[str, Any]],
+    options: Mapping[str, type[Any]],
+    order: list[str],
+) -> Config:
+    """Build one layer's ancestor-chain Config and attach its own rules."""
+    raw_layer = _chain_raw_for(base, raw_by_base, options)
+    cfg = _build_config_from_raw(raw_layer, options, order)
+    for name in order:
+        if name not in cfg.sections:
+            cfg.sections[name] = _disabled_section(name, options[name])
+    cfg.sections = {name: cfg.sections[name] for name in order}
+    cfg.layer_rules = _raw_rules(raw_by_base.get(base, {}))
+    if base == "":
+        # Root layer carries resolved common includes/excludes (including
+        # defaults when [common] or its `excludes` is omitted), so explicit
+        # excludes=[] disables defaults while bare [common] keeps them.
+        cfg.layer_rules["common"] = (
+            list(cfg.common.includes),
+            list(cfg.common.excludes),
+        )
+    return cfg
+
+
+def _resolve_top_enabled(config: Config, layers: list[tuple[str, Config]]) -> None:
+    """Mark each top-level section enabled iff at least one layer enables it."""
+    for name, section in list(config.sections.items()):
+        if not is_dataclass(section) or not hasattr(section, "enabled"):
             continue
-        if len(entry) < 2:
-            raise ConfigError(f"{label} entries must contain at least 2 packages")
-        seen: set[str] = set()
-        for pkg in entry:
-            if not isinstance(pkg, str):
-                raise ConfigError(f"{label}[{index}] entries must be strings")
-            norm = _resolve_dep_path(pkg, rel_dir, f"{label}[{index}]")
-            if norm in seen:
-                raise ConfigError(
-                    f"{label}[{index}] contains duplicate package {norm!r}"
-                )
-            seen.add(norm)
-        resolved.append(sorted(seen))
-    return resolved
+        any_enabled = any(
+            bool(getattr(layer_cfg.sections[name], "enabled", False))
+            for _base, layer_cfg in layers
+            if name in layer_cfg.sections
+        )
+        if section.enabled != any_enabled:
+            config.sections[name] = replace(section, enabled=any_enabled)
 
 
-def _resolve_layer_dep_paths(raw: dict[str, Any], rel_dir: str) -> None:
-    """Rebase explicit dependency-direction package/tsconfig paths in one layer."""
-    dep = raw.get("dependency_direction")
-    if not isinstance(dep, dict):
-        return
-    for lang in _DEP_LANG_SECTIONS:
-        table = dep.get(lang)
-        if not isinstance(table, dict):
-            continue
-        if "allow_cycles" in table and isinstance(table["allow_cycles"], list):
-            table["allow_cycles"] = _resolve_allow_cycles(
-                table["allow_cycles"],
-                rel_dir,
-                f"dependency-direction.{lang}.allow-cycles",
-            )
-        if (
-            lang == "typescript"
-            and "tsconfig" in table
-            and isinstance(table["tsconfig"], str)
-        ):
-            table["tsconfig"] = _resolve_dep_path(
-                table["tsconfig"],
-                rel_dir,
-                "dependency-direction.typescript.tsconfig",
-            )
-
-
-def load_config(directory: Path) -> Config:
+def load_config(
+    directory: Path, options: Mapping[str, type[Any]] | None = None
+) -> Config:
     """Load root and nested .code-health.toml files into a layered Config.
 
-    Returns the merged root-and-nested configuration (used by preflight and
-    `code-health list`) with `layers` populated for per-directory resolution.
+    ``options`` maps hyphenated rule ids to their settings dataclass types.
+    Only explicitly declared sections are populated in ``Config.sections``.
+    Nested-only rules receive disabled placeholders in ancestor layers outside
+    their subtree.
     """
+    registry = options if options is not None else {}
     root = directory.resolve()
     files = _collect_config_files(root)
     raw_by_base: dict[str, dict[str, Any]] = {}
     for rel_dir, path in files:
-        raw = _normalize_layer_raw(_read_toml_file(path))
-        _resolve_layer_dep_paths(raw, rel_dir)
-        raw_by_base[rel_dir] = raw
+        raw_by_base[rel_dir] = _normalize_document(
+            _read_toml_file(path), rel_dir, registry
+        )
 
-    def chain_raw_for(base: str) -> dict[str, Any]:
-        """Return merged raw config along root-to-base ancestor chain."""
-        chain: dict[str, Any] = {}
-        prefixes = ["/".join(base.split("/")[:i]) for i in range(base.count("/") + 2)]
-        for prefix in prefixes:
-            if prefix in raw_by_base:
-                chain = _merge_layer(chain, raw_by_base[prefix], is_root=(prefix == ""))
-        return chain
-
-    # `config` itself keeps historical full-merge reporting (tests and callers
-    # inspecting root settings see merged values); `layers` stores each layer's
-    # own-ancestor-chain config so `config_for(rel)` never leaks sibling
-    # overrides (e.g. `legacy/package-cycles = false`) into other subtrees.
+    order = _declared_order(raw_by_base)
     merged_raw: dict[str, Any] = {}
+    root_common = raw_by_base.get("", {}).get("common")
+    if root_common is None or "excludes" not in root_common:
+        merged_raw["common"] = _default_common_dict()
     for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
-        merged_raw = _merge_layer(merged_raw, raw_by_base[base], is_root=(base == ""))
-
-    def layer_with_rules(base: str, raw_layer: dict[str, Any]) -> Config:
-        """Parse one layer's ancestor-chain config and attach its own rules."""
-        cfg = parse_config(raw_layer)
-        cfg.layer_rules = _raw_rules(raw_by_base.get(base, {}))
-        if base == "":
-            # Root layer carries resolved common includes/excludes (including
-            # defaults when [common] or its `excludes` is omitted), so explicit
-            # excludes=[] still disables defaults while bare [common] keeps them.
-            cfg.layer_rules["common"] = (
-                list(cfg.common.includes),
-                list(cfg.common.excludes),
-            )
-        return cfg
+        merged_raw = _merge_layer(merged_raw, raw_by_base[base], registry)
 
     layers: list[tuple[str, Config]] = [
-        ("", layer_with_rules("", raw_by_base.get("", {})))
+        ("", _layer_with_rules("", raw_by_base, registry, order))
     ]
     for base in sorted(raw_by_base, key=lambda b: (b.count("/"), b)):
         if base:
-            layers.append((base, layer_with_rules(base, chain_raw_for(base))))
+            layers.append((base, _layer_with_rules(base, raw_by_base, registry, order)))
 
-    config = parse_config(merged_raw) if raw_by_base else parse_config({})
+    config = _build_config_from_raw(merged_raw, registry, order)
+    _resolve_top_enabled(config, layers)
     config.layers = layers
-    config.layer_rules = _raw_rules(raw_by_base.get("", {}))
+    config.layer_rules = dict(layers[0][1].layer_rules)
     return config

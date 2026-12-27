@@ -1,6 +1,6 @@
 # code-health
 
-Opinionated repository structure and code-health checker managed with `uv`.
+Execution engine for project-supplied Python rules, managed with `uv`.
 
 ## Overview
 
@@ -23,22 +23,17 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 │   └── workflows/        # CI checks workflow
 ├── .githooks/            # pre-commit and pre-push Git hooks
 ├── docs/
-│   └── custom-checks.md  # custom checks v1 protocol contract
-├── examples/
-│   └── check.py          # example custom check script
-├── schemas/              # JSON schemas for custom-check stdin/stdout (v1)
+│   └── rules.md          # rule SDK, deployment and migration
+├── .code-health/rules/   # ignored local rule package or CI snapshot
 ├── src/code_health/
-│   ├── analysis/         # AST, documentation, metrics, and parameter syntax analysis
-│   ├── checks/           # built-in checks (comment-coverage, dependency-direction,
-│   │                     # directory-structure, document-quality, duplication,
-│   │                     # gtk-rules, parameter-sanity, readability)
 │   ├── core/             # config parsing, scan context, errors, models, reporting
-│   ├── custom/           # custom-check protocol and process-group runner
-│   ├── paths/            # git ignore, pathspec fallback, and segment helpers
+│   ├── loader/           # manifest discovery and authorized imports
+│   ├── paths/            # Git, pathspec fallback, and segment helpers
+│   ├── rules/            # public typed rule SDK
+│   ├── scheduler/        # recursive task dispatch and ordered reduction
 │   ├── cli.py            # CLI argument parsing and entry point
-│   ├── dimensions.py     # unified built-in/custom scheduler
-│   └── preflight.py      # tool and git preflight checks
-├── tests/                # pytest suite grouped by core/, custom/, dependency_direction/, general_checks/, gtk_checks/
+│   └── preflight.py      # selection and authorization
+├── tests/                # engine suite grouped by core/, loader/, scheduler/
 ├── .gitignore
 ├── .python-version
 ├── AGENTS.md
@@ -52,16 +47,16 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 
 ## Constraints
 
-- Configuration file is `.code-health.toml` (legacy `code-health.toml` is rejected with exit 2); nested `.code-health.toml` files apply to their subtree. `[custom-checks]` is root-only.
+- Configuration file is `.code-health.toml` (legacy `code-health.toml` is rejected with exit 2); nested `.code-health.toml` files apply to their subtree. Declare each rule explicitly at the root.
 
 - Python version is pinned to `>=3.15, <3.16` (see `.python-version` and `pyproject.toml`).
-- Keep `tree-sitter-language-pack==1.25.2` pinned unless grammar compatibility (including PEP 758 Python syntax) is re-verified.
+- Keep concrete algorithms, settings, dependencies and tests in the external rules package. See [the rule guide](docs/rules.md).
 - Preserve CLI exit code semantics defined in `src/code_health/core/errors.py` and `src/code_health/cli.py`:
   - `0`: complete with 0 blockers
   - `1`: complete with 1 or more blockers
-  - `2`: usage, configuration, authorization, or enabled GTK tool preflight error
-  - `4`: runtime, git, parse coverage, or custom-check execution error
-- Changes to `[custom-checks.<name>]` execution or payloads must stay consistent with `docs/custom-checks.md`, `schemas/input-v1.json`, `schemas/output-v1.json`, and `examples/check.py`.
+  - `2`: usage, configuration, authorization, or rule preflight error
+  - `4`: runtime, git, parse coverage, or task execution error
+- `list` must never import project code. Only authorize a trusted deployment with `--allow-rules`.
 - Do not edit `README.md` without the user's permission; it is user-facing.
 
 ## Workflow
@@ -79,7 +74,9 @@ just lint         # run ruff check and ty check
 just test         # run pytest suite
 just build        # build sdist and wheel with uv
 just health       # run code-health self-check
-just check        # run all checks matching CI
+just check        # run engine checks matching CI
+just rules::check # verify the linked rule project against this SDK
+just check-all    # verify both projects
 ```
 
 Run `just` to list all recipes.
