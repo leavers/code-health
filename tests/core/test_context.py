@@ -477,37 +477,95 @@ def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
     ) == ["sub/a/main.py"]
 
 
-@pytest.mark.parametrize(
-    "root_excludes_sub",
-    [False, True],
-)
-def test_nested_excludes_prune_external_symlink_under_included_dir(
-    tmp_path: Path, monkeypatch, root_excludes_sub: bool
-) -> None:
+def _repo_with_external_symlink(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a git repo with `sub/a/external` symlinked to outside `tmp_path`."""
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "sub.py").write_text("y = 1\n", encoding="utf-8")
+    (outside / "keep.zig").write_text("pub const x = 1;\n", encoding="utf-8")
 
     repo = tmp_path / "repo"
     (repo / "sub" / "a").mkdir(parents=True)
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     (repo / "sub" / "a" / "main.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "sub" / "a" / "external").symlink_to(outside, target_is_directory=True)
+    return repo, outside
 
-    # Root includes only `main.py` literally (so tier 2 `includes` of other
-    # checks do not reach inside `external/`), and nested config excludes
-    # `a/external/` via `[common]` or `[dependency-direction]`.
-    root_exc = '[common]\nincludes = ["sub/a/main.py"]\n'
-    if root_excludes_sub:
-        root_exc += 'excludes = ["sub/a/external/"]\n'
-    (repo / ".code-health.toml").write_text(root_exc, encoding="utf-8")
+
+@pytest.mark.parametrize("nested_target", ["common", "dependency-direction"])
+def test_nested_excludes_prune_external_symlink_under_wildcard_includes(
+    tmp_path: Path, monkeypatch, nested_target: str
+) -> None:
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+
+    # R7 P1-01 exact reproduction: `a/**/*.py` include root is `sub/a` so
+    # `_include_touches_dir("sub/a/external", ("sub/a",))` is True; only
+    # `_dir_excluded_for_all` prevents descending into `sub/a/external`.
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["sub/a/main.py"]\n', encoding="utf-8"
+    )
     (repo / "sub" / ".code-health.toml").write_text(
-        "[dependency-direction]\n"
-        'includes = ["a/main.py"]\n'
-        'excludes = ["a/external/"]\n',
+        f"[{nested_target}]\n"
+        + (
+            'excludes = ["a/external/"]\n'
+            if nested_target == "common"
+            else 'includes = ["a/**/*.py"]\nexcludes = ["a/external/"]\n'
+        ),
         encoding="utf-8",
     )
 
     assert _assert_external_symlink_not_descended(
         repo, monkeypatch, "sub/a/external"
     ) == ["sub/a/main.py"]
+
+
+@pytest.mark.parametrize(
+    "include_pattern",
+    ["a/external/sub.py", "a/external/keep.zig", "a/external/**/*.zig"],
+)
+def test_special_symlink_include_overrides_common_excludes_without_pruning(
+    tmp_path: Path, include_pattern: str
+) -> None:
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["sub/a/**/*.py"]\n', encoding="utf-8"
+    )
+    (repo / "sub" / ".code-health.toml").write_text(
+        "[common]\n"
+        'excludes = ["a/external/"]\n'
+        f'[dependency-direction]\nincludes = ["{include_pattern}"]\n',
+        encoding="utf-8",
+    )
+
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    expected = {
+        "a/external/sub.py": ["sub/a/external/sub.py"],
+        "a/external/keep.zig": ["sub/a/external/keep.zig"],
+        "a/external/**/*.zig": ["sub/a/external/keep.zig"],
+    }[include_pattern]
+    assert ctx.files_for("dependency-direction") == expected
+
+
+def test_special_symlink_reinclude_file_under_excluded_dir_not_pruned(
+    tmp_path: Path,
+) -> None:
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+
+    # common.includes reaches sub/a/external and common.excludes has `!` re-include.
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["sub/a/**/*.py"]\n', encoding="utf-8"
+    )
+    (repo / "sub" / ".code-health.toml").write_text(
+        '[common]\nexcludes = ["a/external/", "!a/external/sub.py"]\n',
+        encoding="utf-8",
+    )
+
+    from code_health.core.config import load_config
+
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    assert "sub/a/external/sub.py" in ctx.files_for("dependency-direction")
