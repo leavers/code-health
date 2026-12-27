@@ -22,7 +22,7 @@ from code_health.paths.reach import (
     chain_has_positive_includes,
     chain_reaches_dir,
     negated_spec_reaches,
-    pattern_reaches_dir,
+    spec_reaches_sub,
 )
 from code_health.preflight import GitEnvironment, detect_git_environment
 
@@ -286,32 +286,21 @@ def _include_chain(config: Config) -> tuple[tuple[str, PathSpec | None], ...]:
                 patterns.extend(getattr(layer_cfg, name.replace("-", "_")).includes)
             for custom in layer_cfg.custom_checks.values():
                 patterns.extend(custom.includes)
-        positive = [p for p in patterns if not p.startswith("!")]
-        if positive:
-            pairs.append((base, _spec(positive)))
+        if patterns:
+            # Keep `!` rules in order so whole-subtree exclusions prune reachability.
+            pairs.append((base, _spec(patterns)))
     return tuple(pairs)
 
 
 def _include_touches_dir(
     rel: str, include_chain: tuple[tuple[str, PathSpec | None], ...]
 ) -> bool:
-    """Return whether a positive include pattern can select inside special dir `rel`.
+    """Return whether an include chain can select inside special dir `rel`.
 
-    Only layers governing `rel` apply (never a sibling subtree config). Patterns
-    are matched relative to their config `base`, respecting leading `/` anchoring.
+    Delegates to `chain_reaches_dir` so ordered `!` exclusions and layer-relative
+    anchoring share one implementation.
     """
-    for base, spec in include_chain:
-        sub = _layer_rel(rel, base)
-        if sub is None or spec is None:
-            continue
-        for pat in spec.patterns:
-            if (
-                pat.include is True
-                and pat.pattern
-                and pattern_reaches_dir(pat.pattern, sub, "")
-            ):
-                return True
-    return False
+    return chain_reaches_dir(include_chain, rel)
 
 
 def _stat_entry(entry: os.DirEntry[str]) -> tuple[os.stat_result | None, bool]:
@@ -378,19 +367,24 @@ _PruneRules = tuple[
 def _chain_dir_excluded(rel: str, chain: tuple[_LayerRules, ...]) -> bool:
     """Apply layer excludes along root-to-leaf chain (`!` re-includes dir)."""
     excluded = False
+    covers = False
     for layer in chain:
         if layer.exc is None:
             continue
         sub = _layer_rel(rel, layer.base)
         if sub is None:
             continue
-        sub_dir = sub if sub.endswith("/") else f"{sub}/"
+        sub_norm = "" if sub == "." else sub
+        sub_dir = sub_norm if sub_norm.endswith("/") else f"{sub_norm}/"
         hit = layer.exc.check_file(sub_dir).include
         if hit is None:
-            hit = layer.exc.check_file(sub).include
+            hit = layer.exc.check_file(sub_norm).include
         if hit is not None:
             excluded = hit
-    return excluded
+            # A pattern like `sub/a/*` excludes the dir entry itself (`/?$`) but
+            # NOT its descendants; only prune the subtree if excludes also reach inside.
+            covers = hit and spec_reaches_sub(layer.exc, sub_norm)
+    return excluded and covers
 
 
 _PruneCheck = tuple[tuple[_LayerRules, ...], tuple[_LayerRules, ...]]

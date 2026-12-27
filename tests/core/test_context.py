@@ -7,10 +7,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from pathspec import PathSpec
 
 from code_health.core.config import parse_config
 from code_health.core.context import load_scan_context
 from code_health.core.errors import ExecutionError
+from code_health.paths.reach import (
+    negated_spec_reaches,
+    pattern_reaches_dir,
+    spec_reaches_sub,
+)
 from code_health.preflight import detect_git_environment
 
 
@@ -646,14 +652,23 @@ def test_unrelated_negated_exclude_still_prunes_excluded_external_symlink(
     ) == ["sub/a/main.py"]
 
 
-def test_single_star_include_does_not_prune_excluded_external_symlink_descend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "include_list",
+    [
+        '["sub/a/*.py"]',
+        '["sub/a/*"]',
+        '["sub/a/*.py", "!sub/a/external/**"]',
+        '["sub/a/**/*.py", "!sub/a/external/**"]',
+    ],
+)
+def test_nonrecursive_includes_do_not_descend_excluded_external_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_list: str
 ) -> None:
-    """P1-04: `sub/a/*.py` cannot match `sub/a/external/sub.py` across `/`."""
+    """Includes that cannot select files inside `external` still prune it."""
     repo, _outside = _repo_with_external_symlink(tmp_path)
     (repo / ".code-health.toml").write_text(
         '[common]\nexcludes = ["sub/a/external/"]\n'
-        '[dependency-direction]\nincludes = ["sub/a/*.py"]\n',
+        f"[dependency-direction]\nincludes = {include_list}\n",
         encoding="utf-8",
     )
     assert _assert_external_symlink_not_descended(
@@ -701,27 +716,118 @@ def test_mixed_positive_and_negated_includes_do_not_keep_excluded_symlink_alive(
     ) == ["sub/a/main.py"]
 
 
-def test_double_bang_negated_pattern_handles_literal_bang_dir(
+def test_trailing_star_exclude_does_not_prune_descendants_inside_external_symlink(
     tmp_path: Path,
 ) -> None:
-    """`!!sub/a/!external/sub.py` re-includes literal `!external`, not `external`."""
-    repo, _outside = _repo_with_external_symlink(tmp_path)
-    outside_bang = tmp_path / "outside-bang"
-    outside_bang.mkdir()
-    (outside_bang / "sub.py").write_text("z = 1\n", encoding="utf-8")
-    (repo / "sub" / "a" / "!external").symlink_to(
-        outside_bang, target_is_directory=True
-    )
-    (repo / ".code-health.toml").write_text(
-        "[readability]\n"
-        'excludes = ["sub/a/!external/", "!sub/a/!external/sub.py"]\n'
-        'includes = ["sub/a/!external/sub.py"]\n',
-        encoding="utf-8",
-    )
+    """`excludes=["sub/a/*"]` excludes `sub/a/external` entry, not `external/sub.py`."""
     from code_health.core.config import load_config
 
+    repo, outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["sub/a/external/**/*.py"]\nexcludes = ["sub/a/*"]\n',
+        encoding="utf-8",
+    )
     cfg = load_config(repo)
     ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
-    # Tier 1 excludes `!external/` is negated by `!sub/a/!external/sub.py` on the file;
-    # tier 2 `includes` then selects it, so `sub/a/!external` must NOT be pruned.
-    assert ctx.files_for("readability") == ["sub/a/!external/sub.py"]
+    assert ctx.files_for("dependency-direction") == ["sub/a/external/sub.py"]
+
+
+def test_root_slash_include_reaches_internal_symlink_descendants(
+    tmp_path: Path,
+) -> None:
+    """`includes = ["/"]` matches everything, including internal symlinks."""
+    from code_health.core.config import load_config
+
+    repo = tmp_path / "repo"
+    (repo / "real").mkdir(parents=True)
+    (repo / "real" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "alias").symlink_to(repo / "real", target_is_directory=True)
+    (repo / ".code-health.toml").write_text(
+        '[common]\nincludes = ["/"]\n', encoding="utf-8"
+    )
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=False))
+    selected = ctx.files_for("dependency-direction")
+    assert "real/ok.py" in selected
+    assert "alias/ok.py" in selected
+
+
+def test_negated_spec_reaches_strips_exactly_one_bang() -> None:
+    """`!!sub/a/!external/sub.py` targets literal `!sub`, not `sub`."""
+    spec = PathSpec.from_lines("gitignore", ["!!sub/a/!external/sub.py"])
+    assert negated_spec_reaches(spec, "!sub/a/!external") is True
+    assert negated_spec_reaches(spec, "sub/a/external") is False
+
+
+@pytest.mark.parametrize(
+    ("pattern", "rel", "expected"),
+    [
+        ("sub/a/*", "sub/a", True),
+        ("sub/a/*", "sub/a/external", False),
+        ("sub/a/*.py", "sub/a/external", False),
+        ("sub/a/*.py", "sub/a", True),
+        ("sub/a/foo", "sub/a/foo", True),
+        ("sub/a/foo.py", "sub/a/foo.py", True),
+        ("sub/a/", "sub/a", True),
+        ("/", "any/deep/dir", True),
+        ("*", "any/deep/dir", True),
+        ("**/foo.py", "deep/nested", True),
+    ],
+)
+def test_pattern_reaches_dir_trailing_segment_semantics(
+    pattern: str, rel: str, expected: bool
+) -> None:
+    assert pattern_reaches_dir(pattern, rel) is expected
+
+
+@pytest.mark.parametrize(
+    ("patterns", "sub_rel", "expected"),
+    [
+        (["sub/a/**/*.py", "!sub/a/external/**"], "sub/a/external", False),
+        (
+            ["sub/a/**/*.py", "!sub/a/external/**", "sub/a/external/keep.py"],
+            "sub/a/external",
+            True,
+        ),
+        # Partial negation `!sub/a/external/*.py` does not cover deeper files.
+        (["sub/a/**/*.py", "!sub/a/external/*.py"], "sub/a/external", True),
+        (["sub/a/**/*.py", "!sub/a/*"], "sub/a/external", True),
+    ],
+)
+def test_spec_reaches_sub_ordered_negations(
+    patterns: list[str], sub_rel: str, expected: bool
+) -> None:
+    assert (
+        spec_reaches_sub(PathSpec.from_lines("gitignore", patterns), sub_rel)
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*.py",
+        "**/*.py",
+        "sub/**/*.py",
+        "sub/a/*.py",
+        "sub/a/[ab].py",
+        "sub/a/[!x].py",
+        "sub/a/[^x]ervice.py",
+        "sub/a/f?.py",
+        "sub/**/x/*.py",
+        "sub/a/b.txt",
+        "sub/a/b.txt/",
+    ],
+)
+def test_differential_never_prune_matching_descendant(pattern: str) -> None:
+    """If pathspec matches some descendant `rel + suffix`, reach must be True."""
+    ps = PathSpec.from_lines("gitignore", [pattern])
+    for rel in ["sub/a", "sub/a/b", "sub/a/b.txt", "other", "sub"]:
+        for suffix in ["x.py", "b.txt", "b.txt/inner", "inner/x.py", "b"]:
+            candidate = f"{rel}/{suffix}"
+            if ps.match_file(candidate):
+                assert pattern_reaches_dir(pattern, rel) is True, (
+                    pattern,
+                    rel,
+                    candidate,
+                )
