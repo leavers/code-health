@@ -190,18 +190,22 @@ class ScanContext:
         )
         by_base = dict(self._layers)
         selected: list[str] = []
+        rules_cache: dict[tuple[str, ...], tuple] = {}
         for entry in self._entries:
-            chain_bases = self._ancestor_bases(entry.rel)
-            chain_layers = [(b, by_base[b]) for b in chain_bases]
-            check_chain, common_chain = _chain_rules(
-                chain_layers, layered, check_name, custom_name
-            )
-            rules = (
-                check_chain,
-                _has_non_negated_pattern(check_chain),
-                common_chain,
-                _has_non_negated_pattern(common_chain),
-            )
+            chain_bases = tuple(self._ancestor_bases(entry.rel))
+            rules = rules_cache.get(chain_bases)
+            if rules is None:
+                chain_layers = [(b, by_base[b]) for b in chain_bases]
+                check_chain, common_chain = _chain_rules(
+                    chain_layers, layered, check_name, custom_name
+                )
+                rules = (
+                    check_chain,
+                    _has_non_negated_pattern(check_chain),
+                    common_chain,
+                    _has_non_negated_pattern(common_chain),
+                )
+                rules_cache[chain_bases] = rules
             if not self._is_selected(entry, rules):
                 continue
             if entry.is_broken:
@@ -276,19 +280,19 @@ def _layer_include_patterns(config: Config, layered: bool) -> list[str]:
 def _include_roots(config: Config) -> tuple[str, ...]:
     """Collect literal path prefixes of all include patterns across layers."""
     layered = bool(config.layers)
-    patterns = [
-        pattern
-        for _base, layer_cfg in (config.layers or [("", config)])
-        for pattern in _layer_include_patterns(layer_cfg, layered)
-    ]
     roots: list[str] = []
-    for pattern in patterns:
-        cleaned = pattern.lstrip("/")
-        cut = min(
-            (idx for ch in ("*", "?", "[") if (idx := cleaned.find(ch)) != -1),
-            default=len(cleaned),
-        )
-        roots.append(cleaned[:cut].rstrip("/"))
+    for base, layer_cfg in config.layers or [("", config)]:
+        for pattern in _layer_include_patterns(layer_cfg, layered):
+            if pattern.startswith("!"):
+                continue
+            cleaned = pattern.lstrip("/")
+            cut = min(
+                (idx for ch in ("*", "?", "[") if (idx := cleaned.find(ch)) != -1),
+                default=len(cleaned),
+            )
+            prefix = cleaned[:cut].rstrip("/")
+            joined = f"{base}/{prefix}" if base and prefix else base or prefix
+            roots.append(joined)
     return tuple(sorted(set(roots)))
 
 

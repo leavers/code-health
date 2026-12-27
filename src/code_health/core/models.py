@@ -24,6 +24,17 @@ Category = Literal[
 ]
 
 
+_PACKAGE_CYCLE_RULES = frozenset(
+    {"python-package-cycle", "zig-package-cycle", "typescript-package-cycle"}
+)
+
+
+def _package_cycle_key(blocker: Blocker) -> tuple[int, str]:
+    """Sort package-cycle blockers by cardinality then member label."""
+    label = blocker.message.split(" (", 1)[0]
+    return (label.count(" <-> ") + 1, label)
+
+
 @dataclass(slots=True)
 class Blocker:
     """A unified blocking finding produced by a built-in or custom check."""
@@ -101,8 +112,19 @@ class CheckResult:
     incomplete: bool = False
 
     def sorted_blockers(self) -> list[Blocker]:
-        """Return blockers sorted deterministically."""
-        return sorted(self.blockers, key=lambda item: item.sort_key())
+        """Return blockers sorted deterministically.
+
+        Non-package blockers sort by location; package-cycle blockers sort by
+        ``(cycle-set cardinality, sorted package label)`` across languages.
+        """
+        pkg_rules = _PACKAGE_CYCLE_RULES
+        non_pkg = sorted(
+            (b for b in self.blockers if b.rule not in pkg_rules),
+            key=lambda item: item.sort_key(),
+        )
+        pkg = [b for b in self.blockers if b.rule in pkg_rules]
+        pkg.sort(key=_package_cycle_key)
+        return non_pkg + pkg
 
     def to_dict(self) -> dict[str, object]:
         """Return the JSON-compatible form."""

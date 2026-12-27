@@ -360,3 +360,41 @@ def test_worktree_info_exclude_prunes_external_symlink(
         worktree, parse_config({}), detect_git_environment(worktree, no_gitignore=False)
     )
     assert ".meerkat/rules/data.txt" not in ctx.files_for("readability")
+
+
+def test_nested_only_config_preserves_root_default_common_excludes(
+    tmp_path: Path,
+) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "node_modules" / "vendor").mkdir(parents=True)
+    (tmp_path / "node_modules" / "vendor" / "index.py").write_text(
+        "x = 1\n", encoding="utf-8"
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[dependency-direction.python]\npackage-cycles = true\n", encoding="utf-8"
+    )
+    from code_health.core.config import load_config
+
+    config = load_config(tmp_path)
+    ctx = load_scan_context(
+        tmp_path, config, detect_git_environment(tmp_path, no_gitignore=False)
+    )
+    assert ctx.files_for("readability") == ["src/app.py"]
+    assert ctx.files_for("dependency-direction") == ["src/app.py"]
+
+
+def test_custom_check_named_common_rejected_in_config(tmp_path: Path) -> None:
+    import pytest
+
+    from code_health.core.errors import ConfigError
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[custom-checks.common]\ncommand = ["true"]\n', encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="common"):
+        from code_health.core.config import load_config
+
+        load_config(tmp_path)

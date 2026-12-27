@@ -121,6 +121,7 @@ class _StartState:
     seen_states: set[tuple[int, int]]
     path: list[int]
     call_stack: list[tuple[int, int, int]]
+    budget: Callable[[], None] | None = None
 
     def try_push(self, nxt: int, mask: int, branch_count: int) -> None:
         """Push ``nxt`` when unvisited, unseen as a state, and still reaching start."""
@@ -132,10 +133,11 @@ class _StartState:
         if state in self.seen_states:
             return
         self.seen_states.add(state)
-        if branch_count > 1 and not _can_reach_start(
-            nxt, next_mask, self.start_bit, self.adj_mask
-        ):
-            return
+        if branch_count > 1:
+            if self.budget is not None:
+                self.budget()
+            if not _can_reach_start(nxt, next_mask, self.start_bit, self.adj_mask):
+                return
         self.path.append(nxt)
         self.call_stack.append((nxt, next_mask, 0))
 
@@ -226,8 +228,9 @@ class _CycleSearch:
         # Per-SCC floor scales with component size; keep explicit tiny test
         # budgets so step-cap behavior can be verified cheaply.
         if not self.explicit_budget:
-            self.max_steps = max(
-                self.max_steps,
+            # Give each SCC its own floor relative to steps already consumed so
+            # multiple independent SCCs cannot exhaust each other's budget.
+            self.max_steps = self.steps + max(
                 self.limit * 1000,
                 len(comp) * edge_count * 4,
                 5_000_000,
@@ -250,6 +253,7 @@ class _CycleSearch:
             seen_states={(start, start_bit)},
             path=[start],
             call_stack=[(start, start_bit, 0)],
+            budget=self._step_budget,
         )
         seen_cycles: set[int] = set()
         while state.call_stack:
@@ -504,7 +508,7 @@ def _python_graph_parts(run: _LangRunInput, pkg_lang: str) -> tuple:
     """Build Python package graph parts for the pool."""
     from . import python as python_mod
 
-    init_dirs = python_mod._python_init_dirs(run.context.repo)
+    init_dirs = python_mod._python_init_dirs(run.context.repo, run.pool)
     graph = python_mod._build_package_graph(
         run.pool, run.context.read_text, init_dirs, sorted(run.known)
     )
@@ -673,7 +677,9 @@ def package_blockers(context: ScanContext) -> list[Blocker]:
     # by their governing layer for dependency-direction (so explicit `excludes`
     # remove targets and edges into them, while explicit `includes` can pull in
     # `.gitignore`-ignored files). `__init__.py` package boundaries stay physical.
-    repo_files = set(context.physical_files())
+    repo_files = set(context.physical_files()) | {
+        entry.rel for entry in context._entries if not entry.is_broken
+    }
     blockers: list[Blocker] = []
     for pkg_lang in _LANG_MATCH:
         pool = _eligible_pool(context, pkg_lang, by_base)

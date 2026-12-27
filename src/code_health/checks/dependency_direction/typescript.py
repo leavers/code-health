@@ -263,7 +263,11 @@ def _pattern_priority(pattern: str) -> tuple[int, int]:
 
 
 def _resolve_tsconfig_specifier(specifier: str, resolver: _Resolver) -> str | None:
-    """Resolve a non-relative specifier via tsconfig compilerOptions.paths."""
+    """Resolve a non-relative specifier via tsconfig compilerOptions.paths.
+
+    Only the single highest-priority matching pattern is consulted (TypeScript
+    module resolution never falls back to broader patterns after a match).
+    """
     for pattern, targets in sorted(
         resolver.paths.entries,
         key=lambda entry: _pattern_priority(entry[0]),
@@ -278,6 +282,7 @@ def _resolve_tsconfig_specifier(specifier: str, resolver: _Resolver) -> str | No
             hit = _match_known(base, resolver.known)
             if hit is not None:
                 return hit
+        return None
     return None
 
 

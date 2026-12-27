@@ -139,15 +139,27 @@ def test_r2_zig_test_header_with_line_comment_excluded(tmp_path: Path) -> None:
     _write_zig(
         tmp_path,
         "src/alpha/a.zig",
-        'test "cross" // note\n{\n    _ = @import("../beta/b.zig");\n}\n',
+        'test // before name\n    "cross" {\n    _ = @import("../beta/b.zig");\n}\n',
     )
-    _write_zig(tmp_path, "src/beta/b.zig", "pub const x = 1;\n")
-    result = _invoke_toml_repo(tmp_path)
+    # Back-edge beta -> alpha forms a cycle IFF alpha's test block is kept.
+    _write_zig(
+        tmp_path,
+        "src/beta/b.zig",
+        'const a = @import("../alpha/a.zig");\npub const x = 1;\n',
+    )
     (tmp_path / ".code-health.toml").write_text(
         "[dependency-direction.zig]\npackage-cycles = true\n", encoding="utf-8"
     )
+    # include-zig-tests defaults to false -> test import ignored -> 0 package cycles.
     result = _invoke_toml_repo(tmp_path)
     assert [b for b in result.blockers if b.rule == "zig-package-cycle"] == []
+    # Sanity: with include-zig-tests=true there is 1 cycle (fixture forms a cycle).
+    (tmp_path / ".code-health.toml").write_text(
+        "[dependency-direction.zig]\npackage-cycles = true\ninclude-zig-tests = true\n",
+        encoding="utf-8",
+    )
+    result_on = _invoke_toml_repo(tmp_path)
+    assert len([b for b in result_on.blockers if b.rule == "zig-package-cycle"]) == 1
 
 
 def test_r2_nested_whitelist_can_exempt_layer_root_package(tmp_path: Path) -> None:
@@ -174,10 +186,12 @@ def test_r2_reverse_ring_charges_budget_and_hits_limit() -> None:
     # Reverse single ring r_i -> r_{i-1}: for every start > 0, reverse reachability
     # visits all larger-index nodes (O(N) per start = O(N^2) total) even though
     # mutual reachability finds no cycle, so unbudgeted BFS evades the step cap.
-    adj = {f"r{i:04d}": {f"r{(i - 1) % 50:04d}"} for i in range(50)}
-    search = _CycleSearch(limit=10, max_steps=10, explicit_budget=True)
+    n = 60
+    adj = {f"r{i:04d}": {f"r{(i - 1) % n:04d}"} for i in range(n)}
+    # Pure DFS uses < 300 steps here; budgeted reverse BFS adds O(n^2) > 1000.
+    search = _CycleSearch(limit=10, max_steps=600, explicit_budget=True)
     with pytest.raises(ExecutionError):
-        search.run_component([f"r{i:04d}" for i in range(200)], adj)
+        search.run_component([f"r{i:04d}" for i in range(n)], adj)
 
 
 def test_r2_nested_zig_module_map_uses_repo_root_build_zig(tmp_path: Path) -> None:
@@ -199,9 +213,147 @@ def test_r2_nested_zig_module_map_uses_repo_root_build_zig(tmp_path: Path) -> No
                 "}\n"
             ),
             "src/host/root.zig": "pub const x = 1;\n",
-            "src/client/main.zig": 'const h = @import("host");\n',
-            "src/host/back.zig": 'const c = @import("../client/main.zig");\n',
+            "sub/client/main.zig": 'const h = @import("host");\n',
+            "src/host/back.zig": 'const c = @import("../../sub/client/main.zig");\n',
         },
     )
     blockers = _invoke_pkg_blockers(tmp_path, "zig-package-cycle")
     assert len(blockers) == 1
+
+
+def test_r3_explicitly_included_experiments_pkg_boundary(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                '[dependency-direction]\nincludes = ["experiments/**/*.py"]\n'
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "experiments/__init__.py": "",
+            "experiments/a/out.py": "from experiments.b import leaf\n",
+            "experiments/b/leaf.py": "V = 1\n",
+            "experiments/b/back.py": "from experiments.a import out\n",
+        },
+    )
+    # Both subdirs lack __init__.py, so both belong to physical package `experiments`.
+    assert _invoke_pkg_blockers(tmp_path, "python-package-cycle") == []
+
+
+def test_r3_pythonpath_src_absolute_roots_without_init(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                '[dependency-direction]\nincludes = ["src/**/*.py"]\n'
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "src/main.py": "import b.mod\n",
+            "src/b/__init__.py": "",
+            "src/b/mod.py": "V = 1\n",
+            "src/b/back.py": "import main\n",
+        },
+    )
+    blockers = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    assert len(blockers) == 1
+
+
+def test_r3_nonpackage_subdir_does_not_shadow_top_level_package(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                '[dependency-direction]\nincludes = ["src/**/*.py"]\n'
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "src/pkg/__init__.py": "",
+            "src/pkg/ns/main.py": "import b.mod\n",
+            "src/pkg/b/mod.py": "V = 0\n",
+            "src/b/__init__.py": "",
+            "src/b/mod.py": "V = 1\n",
+            "src/b/back.py": "import pkg.ns.main\n",
+        },
+    )
+    # import b.mod must resolve to src/b/mod.py (PYTHONPATH=src), not src/pkg/b/mod.py.
+    blockers = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    assert len(blockers) == 1
+    assert "src/b" in blockers[0].message and "src/pkg" in blockers[0].message
+
+
+def test_r3_tsconfig_no_fallback_to_broader_alias_when_target_excluded(
+    tmp_path: Path,
+) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                '[dependency-direction]\nexcludes = ["lib/util.ts"]\n'
+                "[dependency-direction.typescript]\npackage-cycles = true\n"
+            ),
+            "tsconfig.json": (
+                '{"compilerOptions": {"baseUrl": ".", '
+                '"paths": {"@/*": ["src/*"], "@/shared/*": ["lib/*"]}}}'
+            ),
+            "src/a/out.ts": 'import "@/shared/util";\n',
+            "lib/util.ts": "export const u = 1;\n",
+            "src/shared/util.ts": "export const u = 2;\n",
+            "src/shared/back.ts": 'import "../a/out";\n',
+        },
+    )
+    assert _invoke_pkg_blockers(tmp_path, "typescript-package-cycle") == []
+
+
+def test_r3_zig_block_comment_and_identifier_test_name(tmp_path: Path) -> None:
+    _write_zig(
+        tmp_path,
+        "src/alpha/a.zig",
+        'test /* note */ my_test {\n    _ = @import("../beta/b.zig");\n}\n',
+    )
+    _write_zig(
+        tmp_path,
+        "src/beta/b.zig",
+        'const a = @import("../alpha/a.zig");\n',
+    )
+    (tmp_path / ".code-health.toml").write_text(
+        "[dependency-direction.zig]\npackage-cycles = true\n",
+        encoding="utf-8",
+    )
+    result = _invoke_toml_repo(tmp_path)
+    assert [b for b in result.blockers if b.rule == "zig-package-cycle"] == []
+
+
+def test_r3_package_blocker_sort_order_survives_report(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": (
+                "[dependency-direction.python]\npackage-cycles = true\n"
+            ),
+            "a/x.py": "import b.y\n",
+            "b/y.py": "import a.x\n",
+            "d/u.py": "import e.v\nimport f.w\n",
+            "e/v.py": "import f.w\n",
+            "f/w.py": "import d.u\n",
+        },
+    )
+    # Cycle sets: {d,f} (size 2), {a,b} (size 2), {d,e,f} (size 3).
+    result = _invoke_toml_repo(tmp_path)
+    pkg = result.sorted_blockers()
+    pkg = [b for b in pkg if b.rule == "python-package-cycle"]
+    assert len(pkg) == 3
+    # All size-2 sets come before the size-3 set regardless of file path.
+    assert "d <-> e <-> f" in pkg[-1].message
+    assert all(b.message.split(" (")[0].count(" <-> ") == 1 for b in pkg[:2])
+    # Verify Report.to_dict path also keeps this order:
+    from code_health.core.report import Report
+
+    rep = Report(
+        tool="code-health",
+        command="check",
+        repo=str(tmp_path),
+        status="fail",
+        checks={"dependency-direction": result},
+    )
+    messages = [b["message"] for b in rep.to_dict()["blockers"]["dependency-direction"]]
+    assert messages.index(next(m for m in messages if "a <-> b" in m)) < messages.index(
+        next(m for m in messages if "d <-> e <-> f" in m)
+    )

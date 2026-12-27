@@ -165,21 +165,36 @@ def _blank_keeping_newlines(segment: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in segment)
 
 
-def _match_test_open_brace(content: str, idx: int) -> int | None:
-    """Return index of `{` for a `test ... {` keyword at idx, skipping comments."""
-    pos = idx + 4
+def _skip_ws_and_comments(content: str, pos: int) -> int:
+    """Advance past whitespace, line comments, and block comments."""
     length = len(content)
-    while pos < length and content[pos].isspace():
-        pos += 1
-    if pos < length and content[pos] == '"':
-        pos = _skip_quoted(content, pos, '"')
     while pos < length:
-        while pos < length and content[pos].isspace():
+        if content[pos].isspace():
             pos += 1
+            continue
         if content.startswith("//", pos):
             pos = _skip_to_line_end(content, pos)
             continue
+        if content.startswith("/*", pos):
+            end = content.find("*/", pos + 2)
+            pos = length if end == -1 else end + 2
+            continue
         break
+    return pos
+
+
+def _match_test_open_brace(content: str, idx: int) -> int | None:
+    """Return index of `{` for a `test ... {` keyword at idx, skipping comments."""
+    length = len(content)
+    pos = _skip_ws_and_comments(content, idx + 4)
+    if pos < length and content[pos] == '"':
+        pos = _skip_quoted(content, pos, '"')
+        pos = _skip_ws_and_comments(content, pos)
+    elif pos < length and (content[pos].isalpha() or content[pos] == "_"):
+        pos += 1
+        while pos < length and (content[pos].isalnum() or content[pos] == "_"):
+            pos += 1
+        pos = _skip_ws_and_comments(content, pos)
     return pos if pos < length and content[pos] == "{" else None
 
 

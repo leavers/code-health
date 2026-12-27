@@ -28,7 +28,7 @@ BUILTIN_CHECKS: tuple[str, ...] = (
     "dependency-direction",
     "gtk-rules",
 )
-RESERVED_COMMANDS = frozenset({"check", "list"})
+RESERVED_COMMANDS = frozenset({"check", "list", "common"})
 CHECK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 CUSTOM_CHECK_FIELDS = frozenset(
     {"command", "includes", "excludes", "timeout", "options", "enabled"}
@@ -755,6 +755,14 @@ def load_config(directory: Path) -> Config:
         """Parse one layer's ancestor-chain config and attach its own rules."""
         cfg = parse_config(raw_layer)
         cfg.layer_rules = _raw_rules(raw_by_base.get(base, {}))
+        if base == "" and "common" not in cfg.layer_rules:
+            # Root layer carries default common excludes when root TOML omits
+            # [common] (or omits its excludes), even with only nested TOMLs.
+            inc, exc = cfg.common.includes, cfg.common.excludes
+            raw_common = raw_by_base.get("", {}).get("common", {})
+            if "excludes" in raw_common:
+                exc = list(cfg.common.excludes)
+            cfg.layer_rules["common"] = (list(inc), list(exc))
         return cfg
 
     layers: list[tuple[str, Config]] = [

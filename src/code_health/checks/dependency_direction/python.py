@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import posixpath
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,29 +74,39 @@ def _candidate_prefixes(
 def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     """Return import search roots for an absolute import from ``directory``.
 
-    For a file inside regular package ``a.b.c`` (each level has ``__init__.py``),
-    Python's absolute import searches the directory *containing the top-level
-    package* (``a``'s parent), never ``a.b`` or ``a``. Only walk through
-    continuous ``__init__.py`` ancestors from ``directory``; non-package
-    directories outside a regular package are searched via sys.path fallback
-    (repository root).
+    Regular-package files search the directory containing the top-level regular
+    package (climbing continuous ``__init__.py`` ancestors). Non-package files
+    search ancestor directories that are not themselves regular packages (so
+    `src` is a search root for `src/main.py` and `src/pkg/ns/main.py`, whereas
+    `src/pkg` is not when `src/pkg/__init__.py` exists). Repository root is last.
     """
     current = directory
     while current and current in py_init_dirs:
-        parent = current.rsplit("/", 1)[0] if "/" in current else ""
-        current = parent
-    roots: list[str] = []
-    if current and current != directory:
-        roots.append(current)
-    # For non-package directories (namespace packages / sys.path entries like
-    # `src/` with `src/mod_a/sub`), intermediate ancestor directories act as
-    # sys.path roots too, plus the repository root.
-    parent = current
+        current = current.rsplit("/", 1)[0] if "/" in current else ""
+    # Order from least specific (outermost sys.path root) to most specific so
+    # non-package directories do not shadow sibling top-level packages: for
+    # `src/pkg/ns` (pkg is regular, ns is not) search `src` before `.` before
+    # `src/pkg` (if ever added). Only roots above the regular package's top
+    # parent plus repository root participate.
+    candidates: list[str] = []
+    parent = current or directory
     while parent:
-        next_parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
-        if next_parent not in roots:
-            roots.append(next_parent)
-        parent = next_parent
+        candidates.append(parent)
+        parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+    candidates.reverse()  # outermost first (e.g. "src", then "src/pkg/ns" fallback)
+    roots: list[str] = [r for r in candidates if r not in py_init_dirs]
+    # For non-package leaf dirs (like src/mod_a/sub without __init__.py), only
+    # include outermost non-package root + "" unless explicit PYTHONPATH layout
+    # (file directly under `src` or non-package child inside regular package).
+    if directory not in py_init_dirs:
+        non_pkg_dirs = [r for r in roots if r != ""]
+        if current == directory:
+            # Non-package hierarchy: search outermost non-package root and "".
+            outer = non_pkg_dirs[:1]
+            roots = outer + [""]
+        else:
+            # Non-package subdir inside regular package: outer root then "".
+            roots = non_pkg_dirs[:1] + [""]
     if "" not in roots:
         roots.append("")
     return roots
@@ -301,18 +312,28 @@ __all__ = ["RULE_NAME", "find_package_cycles"]
 def _python_init_dirs(
     repo: Path, selected_files: Iterable[str] | None = None
 ) -> set[str]:
-    """Collect repo-relative directories containing ``__init__.py``.
+    """Collect repo-relative directories physically containing ``__init__.py``.
 
-    Uses physical `__init__.py` files under non-pruned directories (excluding
-    ``.gitignore``-ignored trees) so package boundaries never shift with
-    `includes`/`excludes` or repository layout changes.
+    Ancestor directories of ``selected_files`` (plus their targets) are checked
+    directly so explicit ``includes`` into pruned trees (`experiments`, `.venv`,
+    etc.) keep physical package boundaries; non-pruned trees are also walked.
     """
-    del selected_files
-    from code_health.core.config import CommonOptions
+    root_resolved = repo.resolve()
+    dirs: set[str] = set()
+    for rel in selected_files or ():
+        directory = posixpath.dirname(rel)
+        while True:
+            init_file = repo / directory / "__init__.py"
+            if init_file.is_file() and init_file.resolve().is_relative_to(
+                root_resolved
+            ):
+                dirs.add(directory)
+            parent = posixpath.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
 
     dir_excludes = {
-        item.rstrip("/") for item in CommonOptions().excludes if item.endswith("/")
-    } | {
         "__pycache__",
         ".mypy_cache",
         ".pytest_cache",
@@ -320,7 +341,6 @@ def _python_init_dirs(
         ".tox",
         ".git",
     }
-    dirs: set[str] = set()
     for root_str, subdirs, filenames in os.walk(repo):
         subdirs[:] = [
             name
