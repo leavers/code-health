@@ -1,353 +1,425 @@
-"""Gitignore reachability overapproximation for directory traversal pruning."""
+"""Exact on-demand gitignore reachability for safe directory pruning."""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import TypedDict
 
 from pathspec import PathSpec
-from pathspec.patterns.gitignore.base import _GitIgnoreBasePattern
+
+from code_health.paths.regex_dfa import (
+    BfsTask,
+    CompiledNfa,
+    RegexBudgetError,
+    compile_nfa,
+)
+
+# nfa_idx >= 0 indexes BfsTask.nfas; nfa_idx == -1 means "always matches".
+_ALWAYS_MATCH = -1
+_PatEntry = tuple[int, bool]
+_CompiledLayer = tuple[_PatEntry, ...]
+_SpecKey = tuple[tuple[str, bool], ...]
+_ChainInput = tuple[tuple[str, PathSpec | None], ...]
+_ChainKey = tuple[tuple[str, _SpecKey], ...]
+_DraftPat = tuple[str, str, bool]  # (prefix, regex, include)
 
 
-class _SegPattern(TypedDict):
-    """One segment's compiled glob regex, source text, and slash-eating flags."""
+@dataclass(frozen=True, slots=True)
+class _FoldedChain:
+    """Result of interning one chain after dropping dead/shadowed NFAs."""
 
-    regex: re.Pattern[str] | None
-    source: str
-    is_double_star: bool
-    is_globstar: bool
-    # True only when this segment's pathspec regex can consume `/` (a negated
-    # character class like `[^x]` where `/` itself is not negated).
-    eats_slash: bool
+    layers: tuple[_CompiledLayer, ...]
+    initial: bool
+    has_pos_inc: bool
 
 
-_GLOBSTAR_SEG: _SegPattern = {
-    "regex": None,
-    "source": "**",
-    "is_double_star": True,
-    "is_globstar": True,
-    "eats_slash": True,
-}
+@dataclass(frozen=True, slots=True)
+class _PruneSpec:
+    """Normalized four-chain pruning problem relative to one directory."""
+
+    check_exc: _FoldedChain
+    check_inc: _FoldedChain
+    common_exc: _FoldedChain
+    common_inc: _FoldedChain
+    special: bool
 
 
-@lru_cache(maxsize=1024)
-def _pattern_parts(pattern: str) -> tuple[_SegPattern, ...] | None:
-    """Return segments (None for broad overrides like `/`) of gitignore `pattern`.
-
-    Mirrors `GitIgnoreBasicPattern`: a non-dir pattern ending in a bare `*` segment
-    matches `sub/x/` or `sub/x` but NOT descendants (`/?$` suffix), while any other
-    non-`**` tail matches descendants too (`(?:/|$)` or appended `**`). Segments
-    whose compiled segment glob can match `/` (negated char class like `[!x]`)
-    are marked `eats_slash` so reachability can conservatively cross segments.
-    """
-    raw = pattern if pattern.endswith("\\ ") else pattern.rstrip()
-    is_dir_pattern = raw.endswith("/") and not raw.endswith("\\/")
-    if raw == "/":
-        is_dir_pattern = False
-    raw_segs = raw.split("/")
-    if raw_segs and raw_segs[0] == "":
-        del raw_segs[0]
-    elif len(raw_segs) == 1 or (len(raw_segs) == 2 and not raw_segs[1]):
-        if raw_segs[0] != "**":
-            raw_segs.insert(0, "**")
-    if not raw_segs:
-        raise ValueError("empty pattern")
-    if raw_segs[-1] == "":
-        raw_segs[-1] = "**"
-    segs_raw: list[str] = []
-    for seg in raw_segs:
-        if seg == "**" and segs_raw and segs_raw[-1] == "**":
-            continue
-        segs_raw.append(seg)
-
-    # pathspec single-segment overrides: `**`, `*`, `*/`, `**/` match broadly.
-    if segs_raw in (["**"], ["**", "*"], ["**", "*", "**"]):
-        return None
-
-    segs = tuple(
-        _GLOBSTAR_SEG if seg == "**" else _compile_segment(seg) for seg in segs_raw
+def _spec_key(spec: PathSpec | None) -> _SpecKey:
+    """Return canonical active ``(regex, include)`` tuples for ``spec``."""
+    if spec is None:
+        return ()
+    return tuple(
+        (pat.regex.pattern, bool(pat.include))
+        for pat in spec.patterns
+        if pat.regex is not None and pat.include is not None
     )
-    bare_star_tail = (
-        not is_dir_pattern
-        and segs[-1]["source"] == "*"
-        and not segs[-1]["is_double_star"]
-    )
-    if not is_dir_pattern and not bare_star_tail and not segs[-1]["is_double_star"]:
-        segs = (*segs, _GLOBSTAR_SEG)
-    return segs
 
 
-def _compile_segment(seg: str) -> _SegPattern:
-    """Compile one non-`**` gitignore segment using pathspec's segment logic."""
-    try:
-        src_re = _GitIgnoreBasePattern._translate_segment_glob(seg, "literal")
-        compiled = re.compile(f"^(?:{src_re})$")
-        # In pathspec, negated character classes (`[^...]`) exclude only listed
-        # chars — unless `/` itself is listed, they can match `/` and span segments.
-        neg_classes = re.findall(r"\[\^([^\]]*)\]", src_re)
-        eats_slash = any("/" not in chars for chars in neg_classes)
-    except ValueError, re.error:
-        # Conservative fallback: match any segment (never false-prune).
-        return {
-            "regex": None,
-            "source": seg,
-            "is_double_star": True,
-            "is_globstar": False,
-            "eats_slash": True,
-        }
-    return {
-        "regex": compiled,
-        "source": seg,
-        "is_double_star": False,
-        "is_globstar": False,
-        "eats_slash": eats_slash,
-    }
-
-
-def _tail_reaches(tail: list[_SegPattern], rem: list[str]) -> bool:
-    """Whether remaining pattern `tail` can match directory tail `rem`."""
-    if not tail:
-        return True
-    if any(i < len(tail) for i in _step_all(tail, rem)):
-        return True
-    return len(rem) > 1 and any(i < len(tail) for i in _step_all(tail, rem[1:]))
-
-
-def _head_states_for_cut(
-    head: list[_SegPattern], parts: list[str], cut: int
-) -> tuple[int, set[int]]:
-    """Advance `head` segments through `parts[cut:]`, returning `(m, states)`."""
-    states = _eps(head, {0})
-    m = cut
-    while m < len(parts) and states:
-        nxt = _step(head, states, parts[m])
-        if not nxt:
-            break
-        states = nxt
-        m += 1
-    return m, states
-
-
-def _can_reach_after_slash_class(
-    segs: list[_SegPattern], parts: list[str], first_eat: int, last_eat: int
-) -> bool:
-    """Conservative reachability when negated `[^...]` segments can consume `/`.
-
-    Tries both boundary-aligned suffix matching and partial segment-boundary
-    continuation (a slash-eating segment ending mid-way through `parts[m]`),
-    so it over-approximates and never false-prunes.
-    """
-    for cut in range(len(parts)):
-        if any(i < len(segs) for i in _step_all(segs, parts[cut:])):
-            return True
-    head = segs[: last_eat + 1]
-    for cut in range(len(parts)):
-        m, states = _head_states_for_cut(head, parts, cut)
-        for i in states:
-            if first_eat <= i <= last_eat and _tail_reaches(segs[i + 1 :], parts[m:]):
-                return True
-    return False
-
-
-def pattern_reaches_dir(pattern: str, sub_rel: str) -> bool:
-    """Return whether gitignore `pattern` can match a file strictly inside `sub_rel`.
-
-    `sub_rel` is relative to the pattern's config layer (`""` means inside that layer).
-    """
-    if not pattern:
-        return False
-    if not sub_rel:
-        return True
-    try:
-        segs_opt = _pattern_parts(pattern)
-    except ValueError:
-        return True
-    if segs_opt is None:
-        return True
-    segs = list(segs_opt)
-    parts = sub_rel.split("/")
-    non_globstar_eats = [
-        i for i, s in enumerate(segs) if s["eats_slash"] and not s["is_globstar"]
-    ]
-    if non_globstar_eats:
-        return _can_reach_after_slash_class(
-            segs, parts, non_globstar_eats[0], max(non_globstar_eats)
-        )
-    states = _step_all(segs, parts)
-    return any(i < len(segs) for i in states)
-
-
-def _layer_sub(rel: str, base: str) -> str | None:
-    """Return `rel` relative to `base` (`""` if equal), or None if outside."""
+def _layer_prefix(rel: str, base: str) -> str | None:
+    """Return path prefix for ancestor/equal ``base`` relative to ``rel``."""
+    norm_rel = "" if rel == "." else rel
     if not base:
-        return rel
-    if rel == base:
+        return f"{norm_rel}/" if norm_rel else ""
+    if norm_rel == base:
         return ""
-    if rel.startswith(f"{base}/"):
-        return rel[len(base) + 1 :]
+    if norm_rel.startswith(f"{base}/"):
+        return f"{norm_rel[len(base) + 1 :]}/"
     return None
 
 
-def pattern_covers_subtree(pattern: str, regex: re.Pattern[str], sub_rel: str) -> bool:
-    """Whether `pattern` matches EVERY descendant file strictly inside `sub_rel`.
-
-    Requires an explicit subtree pattern (`dir/` or `dir/**` — never a synthetic
-    appended `**` on a file glob like `_*` or `sub/a/*_*` which only matches a
-    subset of child names). Checks regex on the directory prefix `sub_rel + "/"`
-    (via `search`) so `**/` unanchored `/` and `dir/` `^dir/` forms match.
-    """
-    if "[" in pattern or not pattern:
-        return False
-    if not (pattern.endswith("/") or pattern.endswith("/**") or pattern in ("*", "**")):
-        return False
-    if not (regex.search(f"{sub_rel}/") if sub_rel else regex.search("x/")):
-        return False
-    # Also ensure regex matches an arbitrary nested child (`sub_rel/a/b.py`), not
-    # just one level (`sub/a/*` cannot because its suffix is `/?$`).
-    sample = f"{sub_rel}/a/b.py" if sub_rel else "a/b.py"
-    return bool(regex.search(sample))
+def _is_deeper_base(rel: str, base: str) -> bool:
+    """Return whether ``base`` is strictly nested under directory ``rel``."""
+    norm_rel = "" if rel == "." else rel
+    return bool(base) and (not norm_rel or base.startswith(f"{norm_rel}/"))
 
 
-def _apply_spec_reach(
-    spec: PathSpec, sub_rel: str, live: set[str], inherited: bool
-) -> bool:
-    """Apply `spec` rules to live positive regexes `live` and incoming `inherited`.
-
-    Returns `(inherited, subtree_cleared)`. `inherited` (an incoming match flag
-    from outer config layers whose exact positive regexes were not tracked) is
-    cleared only by a negated pattern proven to cover the whole subtree; exact
-    regex negations still remove matching entries from `live`.
-    """
-    for pat in spec.patterns:
-        if pat.regex is None or pat.include is None or not pat.pattern:
+def _split_chain(chain: _ChainInput, rel: str) -> tuple[_ChainKey, _ChainKey]:
+    """Split ``chain`` into active ``(ancestor_or_equal, deeper)`` keys."""
+    anc: list[tuple[str, _SpecKey]] = []
+    deeper: list[tuple[str, _SpecKey]] = []
+    for base, spec in chain:
+        key = _spec_key(spec)
+        if not key:
             continue
-        key = pat.regex.pattern
-        if pat.include is True:
-            if pattern_reaches_dir(pat.pattern, sub_rel):
-                live.add(key)
-        else:
-            body = pat.pattern[1:]
-            if pattern_covers_subtree(body, pat.regex, sub_rel):
-                live.clear()
-                inherited = False
-            else:
-                live.discard(key)
-    return inherited
+        if _layer_prefix(rel, base) is not None:
+            anc.append((base, key))
+        elif _is_deeper_base(rel, base):
+            deeper.append((base, key))
+    return tuple(anc), tuple(deeper)
 
 
-def spec_reaches_sub(spec: PathSpec, sub_rel: str, matched: bool = False) -> bool:
-    """Return whether `spec` can match some file strictly inside `sub_rel`.
-
-    Folds positive (`include=True`) and negated (`include=False`) rules in order.
-    Positives are tracked by their normalized pathspec regex so a later negation
-    with the exact same regex (e.g. `*.py` then `!**/*.py`) cancels them exactly,
-    while partial `!` rules only clear reachability when proven to cover the whole
-    subtree. Carrying `matched` in lets callers compose across config layers.
-    """
-    live: set[str] = set()
-    inherited = _apply_spec_reach(spec, sub_rel, live, matched)
-    return inherited or bool(live)
+def _has_flag_in_key(chain_key: _ChainKey, wanted: bool) -> bool:
+    """Return whether any pattern in ``chain_key`` has ``include is wanted``."""
+    return any(inc is wanted for _base, spec_key in chain_key for _rx, inc in spec_key)
 
 
-def chain_has_positive_includes(
-    chain: tuple[tuple[str, PathSpec | None], ...],
-) -> bool:
-    """Return whether an include chain declares at least one positive pattern."""
-    return any(
-        spec is not None and any(pat.include is True for pat in spec.patterns)
-        for _base, spec in chain
+def _eval_chain(chain: _FoldedChain, hits: int) -> bool:
+    """Evaluate ordered last-match chain against accepted NFA bitmask."""
+    matched = chain.initial
+    for pats in chain.layers:
+        last_hit: bool | None = None
+        for nfa_idx, inc in pats:
+            if nfa_idx == _ALWAYS_MATCH or ((hits >> nfa_idx) & 1):
+                last_hit = inc
+        if last_hit is not None:
+            matched = last_hit
+    return matched
+
+
+def _chain_const(chain: _FoldedChain) -> bool | None:
+    """Return constant truth value if ``chain`` has no remaining live layers."""
+    return None if chain.layers else chain.initial
+
+
+def _empty_chain() -> _FoldedChain:
+    """Return an empty folded chain representing no applicable layers."""
+    return _FoldedChain((), False, False)
+
+
+class _TaskBuilder:
+    """Interns surviving unique ``(prefix, regex)`` NFAs across chains."""
+
+    def __init__(self, rel: str) -> None:
+        self.rel = rel
+        self.nfas: list[CompiledNfa] = []
+        self.init_masks: list[int] = []
+        self._nfa_ids: dict[tuple[str, str], int] = {}
+        self._prefixed: dict[tuple[str, str], tuple[CompiledNfa, int]] = {}
+
+    def _prefilter(self, prefix: str, regex: str) -> tuple[CompiledNfa, int]:
+        key = (prefix, regex)
+        cached = self._prefixed.get(key)
+        if cached is not None:
+            return cached
+        nfa = compile_nfa(regex)
+        result = (nfa, nfa.advance_prefix(prefix))
+        self._prefixed[key] = result
+        return result
+
+    def _draft_layer(self, prefix: str, spec_key: _SpecKey) -> list[_DraftPat]:
+        pats: list[_DraftPat] = []
+        last_idx_by_rx: dict[str, int] = {}
+        for idx, (rx, _inc) in enumerate(spec_key):
+            last_idx_by_rx[rx] = idx
+        for idx, (rx, inc) in enumerate(spec_key):
+            if last_idx_by_rx[rx] != idx:
+                continue
+            nfa, init_mask = self._prefilter(prefix, rx)
+            if init_mask == 0:
+                continue
+            if init_mask == nfa.tail_loop_bit:
+                pats.clear()
+                pats.append(("", "", inc))
+                continue
+            pats.append((prefix, rx, inc))
+        return pats
+
+    def intern_chain(self, chain_key: _ChainKey, initial: bool = False) -> _FoldedChain:
+        """Fold dead/shadowed layers first, then intern only surviving NFAs."""
+        drafts: list[list[_DraftPat]] = []
+        cur_init = initial
+        has_pos_inc = _has_flag_in_key(chain_key, True)
+        # Walk root-to-leaf; a constant layer shadows all earlier layers.
+        for base, spec_key in chain_key:
+            prefix = _layer_prefix(self.rel, base)
+            if prefix is None:
+                continue
+            pats = self._draft_layer(prefix, spec_key)
+            if len(pats) == 1 and not pats[0][1]:
+                drafts.clear()
+                cur_init = pats[0][2]
+                continue
+            if pats:
+                drafts.append(pats)
+        has_flip = any(inc != cur_init for pats in drafts for _p, _rx, inc in pats)
+        if not has_flip:
+            return _FoldedChain((), cur_init, has_pos_inc)
+        return self._materialize(drafts, cur_init, has_pos_inc)
+
+    def _materialize(
+        self, drafts: list[list[_DraftPat]], initial: bool, has_pos_inc: bool
+    ) -> _FoldedChain:
+        layers: list[_CompiledLayer] = []
+        for pats in drafts:
+            entries: list[_PatEntry] = []
+            for p_prefix, rx, inc in pats:
+                nfa_idx = _ALWAYS_MATCH if not rx else self._intern_nfa(p_prefix, rx)
+                entries.append((nfa_idx, inc))
+            layers.append(tuple(entries))
+        return _FoldedChain(tuple(layers), initial, has_pos_inc)
+
+    def _intern_nfa(self, prefix: str, regex: str) -> int:
+        key = (prefix, regex)
+        idx = self._nfa_ids.get(key)
+        if idx is not None:
+            return idx
+        nfa, init_mask = self._prefilter(prefix, regex)
+        idx = len(self.nfas)
+        self._nfa_ids[key] = idx
+        self.nfas.append(nfa)
+        self.init_masks.append(init_mask)
+        return idx
+
+    def build(self) -> BfsTask:
+        """Finalize the immutable ``BfsTask``."""
+        return BfsTask(tuple(self.nfas), tuple(self.init_masks))
+
+
+def _chain_alive_fn(
+    chain: _FoldedChain | None,
+) -> Callable[[tuple[int, ...]], bool] | None:
+    """Return a mask liveness check when ``chain`` needs a positive NFA match."""
+    if chain is None or chain.initial:
+        return None
+    pos_idxs: list[int] = []
+    for pats in chain.layers:
+        for nfa_idx, inc in pats:
+            if not inc:
+                continue
+            if nfa_idx == _ALWAYS_MATCH:
+                return None
+            pos_idxs.append(nfa_idx)
+    indices = tuple(pos_idxs)
+    # NFA state 0 is strictly absorbing, so all positive masks at 0 means dead.
+    return lambda masks: any(masks[idx] for idx in indices)
+
+
+def _eval_single_chain(builder: _TaskBuilder, chain: _FoldedChain) -> bool:
+    """Return whether ``chain`` matches at least one valid descendant."""
+    const = _chain_const(chain)
+    if const is not None:
+        return const
+    return builder.build().exists_descendant(
+        lambda hits: _eval_chain(chain, hits), _chain_alive_fn(chain)
     )
 
 
-def chain_reaches_dir(chain: tuple[tuple[str, PathSpec | None], ...], rel: str) -> bool:
-    """Return whether an include chain (root-to-leaf layers) matches inside `rel`."""
-    live: set[str] = set()
-    inherited = False
-    for base, spec in chain:
-        if spec is None:
-            continue
-        sub = _layer_sub(rel, base)
-        if sub is None:
-            continue
-        inherited = _apply_spec_reach(spec, sub, live, inherited)
-    return inherited or bool(live)
+def _subtree_selected_predicate(spec: _PruneSpec) -> Callable[[int], bool]:
+    """Build a predicate mirroring ``ScanContext._is_selected`` (tiers 1-4)."""
+
+    def is_selected(hits: int) -> bool:
+        """Evaluate tiers 1-4 and default selection at one candidate end."""
+        if _eval_chain(spec.check_exc, hits):
+            return False
+        if spec.check_inc.has_pos_inc:
+            return _eval_chain(spec.check_inc, hits)
+        if _eval_chain(spec.common_exc, hits):
+            return False
+        if spec.common_inc.has_pos_inc:
+            return _eval_chain(spec.common_inc, hits)
+        return not spec.special
+
+    return is_selected
+
+
+@lru_cache(maxsize=4096)
+def _pattern_reaches_cached(regex: str, sub_rel: str) -> bool:
+    """Cached single-regex descendant reachability check."""
+    builder = _TaskBuilder(sub_rel)
+    chain = builder.intern_chain((("", ((regex, True),)),))
+    return _eval_single_chain(builder, chain)
+
+
+def pattern_reaches_dir(pattern: str, sub_rel: str) -> bool:
+    """Return whether ``pattern`` matches a file strictly inside ``sub_rel``."""
+    if not pattern:
+        return False
+    try:
+        spec = PathSpec.from_lines("gitignore", [pattern])
+        if not spec.patterns:
+            return False
+        pat = spec.patterns[0]
+        if pat.include is None or pat.regex is None:
+            return False
+        return _pattern_reaches_cached(pat.regex.pattern, sub_rel)
+    except RegexBudgetError, re.error, ValueError:
+        return True
+
+
+@lru_cache(maxsize=4096)
+def _spec_reaches_cached(spec_key: _SpecKey, sub_rel: str, matched: bool) -> bool:
+    """Cached single-spec ordered descendant reachability check."""
+    if not spec_key:
+        return matched
+    builder = _TaskBuilder(sub_rel)
+    chain = builder.intern_chain((("", spec_key),), initial=matched)
+    return _eval_single_chain(builder, chain)
+
+
+def spec_reaches_sub(spec: PathSpec, sub_rel: str, matched: bool = False) -> bool:
+    """Return whether ``spec`` leaves some file inside ``sub_rel`` matching."""
+    try:
+        return _spec_reaches_cached(_spec_key(spec), sub_rel, matched)
+    except RegexBudgetError, re.error, ValueError:
+        return True
+
+
+def _matches_dir_entry(regex: re.Pattern[str], sub_rel: str) -> bool:
+    """Return whether ``regex`` matches directory path ``sub_rel`` or ``sub_rel/``."""
+    return bool(sub_rel) and bool(regex.search(sub_rel) or regex.search(f"{sub_rel}/"))
 
 
 def negated_spec_reaches(spec: PathSpec, sub_rel: str) -> bool:
-    """Return whether a `!` rule in `spec` can reach inside layer-relative `sub_rel`.
-
-    Only `include is False` patterns count; strip exactly one leading `!`.
-    """
-    for pat in spec.patterns:
-        if pat.include is not False or not pat.pattern:
-            continue
-        if pattern_reaches_dir(pat.pattern[1:], sub_rel):
+    """Return whether a ``!`` pattern matches ``sub_rel`` or files inside it."""
+    try:
+        neg_regexes = [
+            pat.regex
+            for pat in spec.patterns
+            if pat.include is False and pat.regex is not None
+        ]
+        if not neg_regexes:
+            return False
+        if any(_matches_dir_entry(rx, sub_rel) for rx in neg_regexes):
             return True
-    return False
-
-
-def exclude_spec_covers_subtree(
-    spec: PathSpec, sub_rel: str, excluded: bool = False
-) -> bool:
-    """Whether exclude chain reaching `sub_rel` excludes EVERY descendant of `sub_rel`.
-
-    Positive patterns establish whole-subtree exclusion only via
-    `pattern_covers_subtree` (`dir/` or `dir/**` shapes). Any negated rule reaching
-    inside `sub_rel` clears `excluded` (re-inclusion overrides outer excludes in
-    `_match_chain`). Pass `excluded=True` to carry exclusion from outer layers.
-    """
-    local = False
-    for pat in spec.patterns:
-        if pat.regex is None or pat.include is None or not pat.pattern:
-            continue
-        if pat.include is True:
-            if pattern_covers_subtree(pat.pattern, pat.regex, sub_rel):
-                local = True
-        elif pattern_reaches_dir(pat.pattern[1:], sub_rel):
-            local = False
-            excluded = False
-    return excluded or local
-
-
-def _seg_matches(seg_pat: _SegPattern, seg: str) -> bool:
-    """Match one non-slash path segment against compiled segment pattern."""
-    if seg_pat["is_double_star"]:
+        return any(_pattern_reaches_cached(rx.pattern, sub_rel) for rx in neg_regexes)
+    except RegexBudgetError, re.error, ValueError:
         return True
-    compiled = seg_pat["regex"]
-    return True if compiled is None else bool(compiled.match(seg))
 
 
-def _eps(segs: list[_SegPattern], states: set[int]) -> set[int]:
-    """Expand epsilon transitions through skippable `**` positions."""
-    result = set(states)
-    stack = list(states)
-    while stack:
-        i = stack.pop()
-        if i < len(segs) and segs[i]["is_double_star"] and (i + 1) not in result:
-            result.add(i + 1)
-            stack.append(i + 1)
-    return result
+def _intern_common_chains(
+    builder: _TaskBuilder,
+    check_exc: _FoldedChain,
+    check_inc: _FoldedChain,
+    common_keys: tuple[_ChainKey, _ChainKey],
+) -> tuple[_FoldedChain, _FoldedChain] | bool:
+    """Intern common chains only when tier 3/4 can actually affect selection."""
+    if check_inc.has_pos_inc:
+        inc_const = _chain_const(check_inc)
+        if inc_const is False:
+            return True
+        if _chain_const(check_exc) is False and inc_const is not None:
+            return not inc_const
+        return _empty_chain(), _empty_chain()
+    common_inc = builder.intern_chain(common_keys[1])
+    if common_inc.has_pos_inc and _chain_const(common_inc) is False:
+        return True
+    common_exc = builder.intern_chain(common_keys[0])
+    if _chain_const(common_exc) is True and _chain_const(check_inc) is False:
+        return True
+    return common_exc, common_inc
 
 
-def _step(segs: list[_SegPattern], states: set[int], seg: str) -> set[int]:
-    """Advance NFA states by consuming one path segment `seg`."""
-    nxt: set[int] = set()
-    for i in states:
-        if i >= len(segs):
-            continue
-        if segs[i]["is_double_star"]:
-            nxt.update((i, i + 1))
-        elif _seg_matches(segs[i], seg):
-            nxt.add(i + 1)
-    return _eps(segs, nxt)
+@lru_cache(maxsize=4096)
+def _cannot_reach_cached(
+    rel: str,
+    special: bool,
+    keys: tuple[_ChainKey, _ChainKey, _ChainKey, _ChainKey],
+) -> bool:
+    """Cached exact four-chain pruning decision for directory ``rel``."""
+    check_exc_k, check_inc_k, common_exc_k, common_inc_k = keys
+    has_any_inc = _has_flag_in_key(check_inc_k, True) or _has_flag_in_key(
+        common_inc_k, True
+    )
+    if special and not has_any_inc:
+        return True
+    if not (check_exc_k or check_inc_k or common_exc_k or common_inc_k):
+        return special
+    builder = _TaskBuilder(rel)
+    check_exc = builder.intern_chain(check_exc_k)
+    if _chain_const(check_exc) is True:
+        return True
+    check_inc = builder.intern_chain(check_inc_k)
+    common = _intern_common_chains(
+        builder, check_exc, check_inc, (common_exc_k, common_inc_k)
+    )
+    if isinstance(common, bool):
+        return common
+    common_exc, common_inc = common
+    task = builder.build()
+    spec = _PruneSpec(
+        check_exc=check_exc,
+        check_inc=check_inc,
+        common_exc=common_exc,
+        common_inc=common_inc,
+        special=special,
+    )
+    predicate = _subtree_selected_predicate(spec)
+    if not task.nfas:
+        return not predicate(0)
+    active_inc = (
+        check_inc
+        if check_inc.has_pos_inc
+        else (common_inc if common_inc.has_pos_inc else None)
+    )
+    return not task.exists_descendant(predicate, _chain_alive_fn(active_inc))
 
 
-def _step_all(segs: list[_SegPattern], parts: list[str]) -> set[int]:
-    """Advance NFA states across directory segments `parts`."""
-    states = _eps(segs, {0})
-    for seg in parts:
-        states = _step(segs, states, seg)
-        if not states:
-            break
-    return states
+def check_cannot_reach_subtree(
+    rel: str,
+    special: bool,
+    chains: tuple[_ChainInput, _ChainInput, _ChainInput, _ChainInput],
+) -> bool:
+    """Return True iff no descendant of ``rel`` can be selected (tiers 1-4).
+
+    ``chains`` is ``(check_exc, check_inc, common_exc, common_inc)``. Ignores
+    tier-5 gitignore (safe superset). On budget or regex errors returns False
+    (no prune), except when ``special`` is True and no positive include applies
+    to ``rel`` (handled before compiling any regex). Synthetic deeper layers
+    that can include or un-exclude descendants conservatively skip pruning.
+    """
+    exc_k, exc_d = _split_chain(chains[0], rel)
+    inc_k, inc_d = _split_chain(chains[1], rel)
+    cexc_k, cexc_d = _split_chain(chains[2], rel)
+    cinc_k, cinc_d = _split_chain(chains[3], rel)
+    has_deeper_inc = _has_flag_in_key(inc_d, True) or _has_flag_in_key(cinc_d, True)
+    has_any_inc = (
+        _has_flag_in_key(inc_k, True)
+        or _has_flag_in_key(cinc_k, True)
+        or has_deeper_inc
+    )
+    if special and not has_any_inc:
+        return True
+    # _collect_config_files skips .git and rglob never follows symlinks, so
+    # prunable dirs have no descendant configs; only synthetic callers hit this.
+    if (
+        has_deeper_inc
+        or _has_flag_in_key(exc_d, False)
+        or _has_flag_in_key(cexc_d, False)
+    ):
+        return False
+    try:
+        return _cannot_reach_cached(rel, special, (exc_k, inc_k, cexc_k, cinc_k))
+    except RegexBudgetError, re.error, ValueError:
+        return False
