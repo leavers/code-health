@@ -21,8 +21,7 @@ from code_health.paths.ignore import (
 from code_health.paths.reach import (
     chain_has_positive_includes,
     chain_reaches_dir,
-    negated_spec_reaches,
-    spec_reaches_sub,
+    exclude_spec_covers_subtree,
 )
 from code_health.preflight import GitEnvironment, detect_git_environment
 
@@ -46,7 +45,6 @@ class _WalkState:
     crossed_outside: bool
     in_git: bool
     via_dir_symlink: bool
-    include_chains: tuple[tuple[str, PathSpec | None], ...]
     prune_rules: _PruneRules
     ignore_mode: str
 
@@ -271,38 +269,6 @@ class ScanContext:
             raise ExecutionError(f"{rel}: {error}") from error
 
 
-def _include_chain(config: Config) -> tuple[tuple[str, PathSpec | None], ...]:
-    """Collect positive include specs per config layer for special-dir descent."""
-    layered = bool(config.layers)
-    pairs: list[tuple[str, PathSpec | None]] = []
-    for base, layer_cfg in config.layers or [("", config)]:
-        patterns: list[str] = []
-        if layered:
-            for inc, _exc in layer_cfg.layer_rules.values():
-                patterns.extend(inc)
-        else:
-            patterns.extend(layer_cfg.common.includes)
-            for name in BUILTIN_CHECKS:
-                patterns.extend(getattr(layer_cfg, name.replace("-", "_")).includes)
-            for custom in layer_cfg.custom_checks.values():
-                patterns.extend(custom.includes)
-        if patterns:
-            # Keep `!` rules in order so whole-subtree exclusions prune reachability.
-            pairs.append((base, _spec(patterns)))
-    return tuple(pairs)
-
-
-def _include_touches_dir(
-    rel: str, include_chain: tuple[tuple[str, PathSpec | None], ...]
-) -> bool:
-    """Return whether an include chain can select inside special dir `rel`.
-
-    Delegates to `chain_reaches_dir` so ordered `!` exclusions and layer-relative
-    anchoring share one implementation.
-    """
-    return chain_reaches_dir(include_chain, rel)
-
-
 def _stat_entry(entry: os.DirEntry[str]) -> tuple[os.stat_result | None, bool]:
     """Stat a directory entry, classifying broken or cyclic symlinks."""
     try:
@@ -364,27 +330,34 @@ _PruneRules = tuple[
 ]
 
 
-def _chain_dir_excluded(rel: str, chain: tuple[_LayerRules, ...]) -> bool:
-    """Apply layer excludes along root-to-leaf chain (`!` re-includes dir)."""
-    excluded = False
-    covers = False
+def _exc_spec_chain(
+    chain: tuple[_LayerRules, ...], rel: str
+) -> tuple[tuple[str, PathSpec | None], ...]:
+    """Return `(base, exc_spec)` for layers governing `rel` that have excludes."""
+    pairs: list[tuple[str, PathSpec | None]] = []
     for layer in chain:
-        if layer.exc is None:
-            continue
-        sub = _layer_rel(rel, layer.base)
-        if sub is None:
-            continue
-        sub_norm = "" if sub == "." else sub
-        sub_dir = sub_norm if sub_norm.endswith("/") else f"{sub_norm}/"
-        hit = layer.exc.check_file(sub_dir).include
-        if hit is None:
-            hit = layer.exc.check_file(sub_norm).include
-        if hit is not None:
-            excluded = hit
-            # A pattern like `sub/a/*` excludes the dir entry itself (`/?$`) but
-            # NOT its descendants; only prune the subtree if excludes also reach inside.
-            covers = hit and spec_reaches_sub(layer.exc, sub_norm)
-    return excluded and covers
+        if layer.exc is not None and _layer_rel(rel, layer.base) is not None:
+            pairs.append((layer.base, layer.exc))
+    return tuple(pairs)
+
+
+def _chain_dir_excluded(
+    rel: str, chain: tuple[tuple[str, PathSpec | None], ...]
+) -> bool:
+    """Fold layer exclude specs root-to-leaf for whole-subtree exclusion of `rel`.
+
+    Returns True only when every descendant file inside `rel` is excluded by
+    `_match_chain` (`exclude=True` on every child path), conservatively carrying
+    exclusion from outer layers and clearing it on any `!` reach or non-covering layer.
+    """
+    excluded = False
+    for base, spec in chain:
+        sub = _layer_rel(rel, base)
+        if sub is not None and spec is not None:
+            excluded = exclude_spec_covers_subtree(
+                spec, "" if sub == "." else sub, excluded
+            )
+    return excluded
 
 
 _PruneCheck = tuple[tuple[_LayerRules, ...], tuple[_LayerRules, ...]]
@@ -395,9 +368,8 @@ def _dir_excluded_for_all(rel: str, special: bool, prune_rules: _PruneRules) -> 
 
     Conservatively mirrors `ScanContext._is_selected` precedence (tier 1 check
     excludes > tier 2 check includes > tier 3 common excludes > tier 4 common
-    includes > default non-special only). Ancestor-scoped chains keep sibling
-    configs from pruning internal symlinks, and `!` / glob segment checks keep
-    pruning sound.
+    includes > default non-special only), evaluated per check independently so
+    one check's `!` rules never cancel another check's includes.
     """
     return all(
         _check_cannot_reach(
@@ -422,64 +394,31 @@ def _check_cannot_reach(
     (exc_chain, inc_chain), common_exc_chain, common_inc_chain = prune
     # Only config layers governing `rel` itself can govern files under `rel`;
     # deeper sibling configs (e.g. `sub/...` when pruning `alias`) never apply.
-    exc_pairs = _chain_for_dir(exc_chain, rel)
+    exc_pairs = _exc_spec_chain(exc_chain, rel)
     inc_pairs = _chain_for_dir(inc_chain, rel)
-    common_exc_pairs = _chain_for_dir(common_exc_chain, rel)
+    common_exc_pairs = _exc_spec_chain(common_exc_chain, rel)
     common_inc_pairs = _chain_for_dir(common_inc_chain, rel)
 
-    if _chain_dir_excluded(rel, exc_chain) and not _chain_reinclude_reaches(
-        exc_pairs, rel
-    ):
+    if _chain_dir_excluded(rel, exc_pairs):
         return True
     if chain_has_positive_includes(inc_pairs):
         # Tier 2 includes decide alone and override tiers 3/4 (common rules).
         return not chain_reaches_dir(inc_pairs, rel)
-    if _chain_dir_excluded(rel, common_exc_chain) and not _chain_reinclude_reaches(
-        common_exc_pairs, rel
-    ):
+    if _chain_dir_excluded(rel, common_exc_pairs):
         return True
     if chain_has_positive_includes(common_inc_pairs):
         return not chain_reaches_dir(common_inc_pairs, rel)
     return special
 
 
-def _chain_reinclude_reaches(
-    exc_pairs: tuple[tuple[str, PathSpec | None], ...], rel: str
-) -> bool:
-    """Return whether a `!` rule could re-include a descendant of `rel`.
-
-    `rel` is a repo-relative directory; `!` patterns in `exc_pairs` are relative to
-    each layer's `base`. `target_rel` passed to `negated_spec_reaches` is relative to
-    `base` (`""` = the entire subtree of `base` when `rel` is an ancestor of `base`).
-    """
-    for base, spec in exc_pairs:
-        if spec is None:
-            continue
-        if not base:
-            target_rel = rel
-        elif rel == base:
-            target_rel = ""
-        elif rel.startswith(f"{base}/"):
-            target_rel = rel[len(base) + 1 :]
-        elif base.startswith(f"{rel}/"):
-            target_rel = ""
-        else:
-            continue
-        if negated_spec_reaches(spec, target_rel):
-            return True
-    return False
-
-
 def _chain_for_dir(
     chain: tuple[_LayerRules, ...], rel: str
 ) -> tuple[tuple[str, PathSpec | None], ...]:
-    """Return `(base, spec)` pairs of layers governing `rel` (both inc and exc)."""
+    """Return `(base, inc_spec)` pairs of layers governing `rel` with includes."""
     pairs: list[tuple[str, PathSpec | None]] = []
     for layer in chain:
-        if _layer_rel(rel, layer.base) is not None:
-            pairs.append(
-                (layer.base, layer.inc if layer.inc is not None else layer.exc)
-            )
+        if layer.inc is not None and _layer_rel(rel, layer.base) is not None:
+            pairs.append((layer.base, layer.inc))
     return tuple(pairs)
 
 
@@ -502,15 +441,12 @@ def _descend_dir(
             return
         if state.ignore_mode != "disabled" and dir_ignored_by_pathspec(state.root, rel):
             return
-    if special and not _include_touches_dir(rel, state.include_chains):
-        return
     next_state = _WalkState(
         root=state.root,
         ancestors=state.ancestors | {key},
         crossed_outside=outside,
         in_git=in_git,
         via_dir_symlink=state.via_dir_symlink or item.is_symlink(),
-        include_chains=state.include_chains,
         prune_rules=state.prune_rules,
         ignore_mode=state.ignore_mode,
     )
@@ -581,7 +517,6 @@ def load_scan_context(
         crossed_outside=False,
         in_git=False,
         via_dir_symlink=False,
-        include_chains=_include_chain(config),
         prune_rules=prune_rules,
         ignore_mode=env.mode,
     )

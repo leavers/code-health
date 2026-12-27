@@ -225,7 +225,7 @@ def test_type_checking_excluded_and_runtime_imports_kept(tmp_path: Path) -> None
         tmp_path,
         {
             "src/pkg_a/a.py": (
-                "def load() -> None:\n    from pkg_b.b import VALUE\n    _ = pkg_b.b\n"
+                "def load() -> None:\n    from pkg_b.b import VALUE\n    _ = VALUE\n"
             ),
         },
     )

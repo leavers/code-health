@@ -19,13 +19,14 @@ class _SegPattern(TypedDict):
 
 
 @lru_cache(maxsize=1024)
-def _pattern_parts(pattern: str) -> tuple[tuple[_SegPattern, ...] | None, bool]:
-    """Return `(segments_or_none_for_override, is_dir_pattern)` for gitignore `pattern`.
+def _pattern_parts(pattern: str) -> tuple[_SegPattern, ...] | None:
+    """Return segments (None for broad overrides like `/`) of gitignore `pattern`.
 
-    Mirrors `GitIgnoreBasicPattern`: `"/"` is special-cased to match everything;
-    a non-dir pattern ending in a bare `*` segment matches `sub/x/` or `sub/x`
-    but NOT descendants of that directory (`/?$` suffix), while any other
-    non-`**` tail matches descendants too (`(?:/|$)` or appended `**`).
+    Mirrors `GitIgnoreBasicPattern`: a non-dir pattern ending in a bare `*` segment
+    matches `sub/x/` or `sub/x` but NOT descendants (`/?$` suffix), while any other
+    non-`**` tail matches descendants too (`(?:/|$)` or appended `**`). Segments
+    with character classes (`[...]`) may match `/` in pathspec (e.g. `[^x]`), so
+    they are treated conservatively as `**`.
     """
     raw = pattern if pattern.endswith("\\ ") else pattern.rstrip()
     is_dir_pattern = raw.endswith("/") and not raw.endswith("\\/")
@@ -39,8 +40,7 @@ def _pattern_parts(pattern: str) -> tuple[tuple[_SegPattern, ...] | None, bool]:
             raw_segs.insert(0, "**")
     if not raw_segs:
         raise ValueError("empty pattern")
-    trailing_slash = raw_segs[-1] == ""
-    if trailing_slash:
+    if raw_segs[-1] == "":
         raw_segs[-1] = "**"
     segs_raw: list[str] = []
     for seg in raw_segs:
@@ -50,7 +50,7 @@ def _pattern_parts(pattern: str) -> tuple[tuple[_SegPattern, ...] | None, bool]:
 
     # pathspec single-segment overrides: `**`, `*`, `*/`, `**/` match broadly.
     if segs_raw in (["**"], ["**", "*"], ["**", "*", "**"]):
-        return None, is_dir_pattern
+        return None
 
     segs = tuple(
         {"regex": None, "source": "**", "is_double_star": True}
@@ -70,7 +70,7 @@ def _pattern_parts(pattern: str) -> tuple[tuple[_SegPattern, ...] | None, bool]:
             "is_double_star": True,
         }
         segs = (*segs, extra)
-    return segs, is_dir_pattern
+    return segs
 
 
 def _compile_segment(seg: str) -> _SegPattern:
@@ -80,41 +80,48 @@ def _compile_segment(seg: str) -> _SegPattern:
         compiled = re.compile(f"^(?:{src_re})$")
     except ValueError, re.error:
         # Conservative fallback: match any segment (never false-prune).
-        return {"regex": None, "source": seg, "is_double_star": False}
+        return {"regex": None, "source": seg, "is_double_star": True}
     return {"regex": compiled, "source": seg, "is_double_star": False}
 
 
-def pattern_reaches_dir(pattern: str, rel: str, base: str = "") -> bool:
-    """Return whether gitignore `pattern` can match a file inside `rel`.
+def pattern_reaches_dir(pattern: str, sub_rel: str) -> bool:
+    """Return whether gitignore `pattern` can match a file strictly inside `sub_rel`.
 
-    `pattern` belongs to config layer `base` (repo-relative directory; `""` is root);
-    `rel` is a repo-relative directory being considered for pruning (`base` must
-    already be converted if non-empty; callers pass layer-relative `sub` and `""`).
-    Only descendants strictly inside `rel` (at least one more path segment) count,
-    so trailing `sub/a/*` does not reach below `sub/a/<matched-name>`.
+    `sub_rel` is relative to the pattern's config layer (`""` means inside that layer).
     """
     if not pattern:
         return False
-    try:
-        segs_opt, _is_dir = _pattern_parts(pattern)
-    except ValueError:
+    if not sub_rel:
         return True
-    sub = _layer_sub(rel, base)
-    if sub is None:
+    try:
+        segs_opt = _pattern_parts(pattern)
+    except ValueError:
         return True
     if segs_opt is None:
         return True
     segs = list(segs_opt)
-    parts = sub.split("/") if sub else []
+    parts = sub_rel.split("/")
     states = _step_all(segs, parts)
-    return _can_match_descendant(states, len(segs))
+    return any(i < len(segs) for i in states) or _charclass_prefix_reaches(
+        pattern, segs_opt, sub_rel
+    )
 
 
-def _can_match_descendant(states: set[int], segs_len: int) -> bool:
-    """Whether NFA has any non-terminal position left after consuming `rel`."""
-    # Any surviving non-terminal position (`i < n`, including a `**` self-loop)
-    # can advance through remaining segments with a suitable child filename.
-    return any(i < segs_len for i in states)
+def _charclass_prefix_reaches(
+    pattern: str, segs_opt: tuple[_SegPattern, ...], sub_rel: str
+) -> bool:
+    """Conservative fallback when `[^x]` segments can consume `/` across segments."""
+    if "[" not in pattern:
+        return False
+    leading: list[str] = []
+    for seg in segs_opt:
+        if seg["is_double_star"] or "[" in seg["source"]:
+            break
+        leading.append(seg["source"])
+    if not leading:
+        return False
+    prefix = "/".join(leading)
+    return sub_rel == prefix or sub_rel.startswith(f"{prefix}/")
 
 
 def _layer_sub(rel: str, base: str) -> str | None:
@@ -128,38 +135,53 @@ def _layer_sub(rel: str, base: str) -> str | None:
     return None
 
 
-def spec_reaches_sub(spec: PathSpec, sub_rel: str) -> bool:
-    """Return whether `spec` (include or exclude patterns) reaches inside `sub_rel`.
-
-    Ordered approximation: a positive (`include=True`) pattern that can reach any
-    descendant of `sub_rel` marks reachable; a negated (`include=False`) pattern
-    clears it only when that rule covers the ENTIRE `sub_rel` subtree (otherwise
-    unmentioned descendants remain reachable).
-    """
-    matched = False
-    for pat in spec.patterns:
-        if pat.include is True and pat.pattern:
-            if pattern_reaches_dir(pat.pattern, sub_rel):
-                matched = True
-        elif pat.include is False and pat.pattern and pat.regex is not None:
-            if _negated_covers_subtree(pat.pattern[1:], pat.regex, sub_rel):
-                matched = False
-    return matched
-
-
-def _negated_covers_subtree(raw: str, regex: re.Pattern[str], sub_rel: str) -> bool:
-    """Whether `!` target matches `sub_rel` and all descendants beneath it."""
+def pattern_covers_subtree(pattern: str, regex: re.Pattern[str], sub_rel: str) -> bool:
+    """Whether `pattern` matches every descendant file strictly inside `sub_rel`."""
+    if "[" in pattern:
+        # `[^x]`-style classes can consume `/` at the boundary only for some children.
+        return False
     try:
-        segs_opt, _is_dir = _pattern_parts(raw)
+        segs_opt = _pattern_parts(pattern)
     except ValueError:
         return False
-    if not (regex.match(sub_rel) or regex.match(f"{sub_rel}/")):
-        return False
+    # Probe a representative child to reject patterns that only match `sub_rel/`.
+    probe = f"{sub_rel}/__child_probe__" if sub_rel else "__child_probe__"
     if segs_opt is None:
-        # Overrides are regex `.` or `/`; both match every descendant of a dir.
-        return True
-    # Only patterns whose compiled tail is `**` match every possible descendant.
-    return segs_opt[-1]["is_double_star"]
+        return bool(regex.search(probe))
+    return segs_opt[-1]["is_double_star"] and bool(regex.search(probe))
+
+
+def spec_reaches_sub(spec: PathSpec, sub_rel: str, matched: bool = False) -> bool:
+    """Return whether `spec` can match some file strictly inside `sub_rel`.
+
+    Folds positive (`include=True`) and negated (`include=False`) rules in order.
+    Positives are tracked by their normalized pathspec regex so a later negation
+    with the exact same regex (e.g. `*.py` then `!**/*.py`) cancels them exactly,
+    while partial `!` rules only clear reachability when proven to cover the whole
+    subtree. Carrying `matched` in lets callers compose across config layers.
+    """
+    pos_regexes: set[str] = set()
+    local = False
+    for pat in spec.patterns:
+        if pat.regex is None or pat.include is None or not pat.pattern:
+            continue
+        if pat.include is True:
+            if pattern_reaches_dir(pat.pattern, sub_rel):
+                local = True
+                pos_regexes.add(pat.regex.pattern)
+        else:
+            body = pat.pattern[1:]
+            if pattern_covers_subtree(body, pat.regex, sub_rel):
+                local = False
+                matched = False
+            elif (
+                local
+                and pat.regex.pattern in pos_regexes
+                and pos_regexes == {pat.regex.pattern}
+            ):
+                # Same regex as the only positive(s) so far: exact cancellation.
+                local = False
+    return matched or local
 
 
 def chain_has_positive_includes(
@@ -173,14 +195,15 @@ def chain_has_positive_includes(
 
 
 def chain_reaches_dir(chain: tuple[tuple[str, PathSpec | None], ...], rel: str) -> bool:
-    """Return whether an include chain can match some descendant of `rel`."""
+    """Return whether an include chain (root-to-leaf layers) matches inside `rel`."""
+    matched = False
     for base, spec in chain:
         if spec is None:
             continue
         sub = _layer_sub(rel, base)
-        if sub is not None and spec_reaches_sub(spec, sub):
-            return True
-    return False
+        if sub is not None:
+            matched = spec_reaches_sub(spec, sub, matched)
+    return matched
 
 
 def negated_spec_reaches(spec: PathSpec, sub_rel: str) -> bool:
@@ -194,6 +217,28 @@ def negated_spec_reaches(spec: PathSpec, sub_rel: str) -> bool:
         if pattern_reaches_dir(pat.pattern[1:], sub_rel):
             return True
     return False
+
+
+def exclude_spec_covers_subtree(
+    spec: PathSpec, sub_rel: str, excluded: bool = False
+) -> bool:
+    """Whether exclude chain reaching `sub_rel` excludes EVERY descendant of `sub_rel`.
+
+    Positive patterns matching the whole subtree establish exclusion; any negated
+    rule reaching inside `sub_rel` conservatively un-proves whole-subtree exclusion.
+    Pass `excluded=True` to carry exclusion in from an outer config layer.
+    """
+    local = False
+    for pat in spec.patterns:
+        if pat.regex is None or pat.include is None or not pat.pattern:
+            continue
+        if pat.include is True:
+            if pattern_covers_subtree(pat.pattern, pat.regex, sub_rel):
+                local = True
+        elif pattern_reaches_dir(pat.pattern[1:], sub_rel):
+            local = False
+            excluded = False
+    return excluded or local
 
 
 def _seg_matches(seg_pat: _SegPattern, seg: str) -> bool:

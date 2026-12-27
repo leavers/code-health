@@ -831,3 +831,106 @@ def test_differential_never_prune_matching_descendant(pattern: str) -> None:
                     rel,
                     candidate,
                 )
+
+
+@pytest.mark.parametrize(
+    ("toml", "expected_dep", "expected_readability"),
+    [
+        pytest.param(
+            '[common]\nincludes = ["sub/a/external/**/*.py"]\n'
+            "[readability]\n"
+            'includes = ["sub/a/main.py", "!sub/a/external/**"]\n'
+            "[dependency-direction.python]\npackage-cycles = true\n",
+            ["sub/a/external/sub.py"],
+            ["sub/a/main.py"],
+            id="other-check-negation-does-not-cancel-common-include",
+        ),
+        pytest.param(
+            '[common]\nincludes = ["sub/a/**/*.py"]\n'
+            "[dependency-direction]\n"
+            'includes = ["sub/a/**/*.py", "!sub/a/external/**"]\n',
+            ["sub/a/main.py"],
+            ["sub/a/external/sub.py", "sub/a/main.py"],
+            id="check-own-negation-still-prunes-its-selection",
+        ),
+        pytest.param(
+            '[common]\nincludes = ["sub/a/external/**/*.py"]\n'
+            'excludes = ["sub/a/*", "*.tmp", "!sub/a/keep.py"]\n',
+            ["sub/a/external/sub.py"],
+            ["sub/a/external/sub.py"],
+            id="dir-only-exclude-plus-unrelated-pattern-keeps-descendants",
+        ),
+        pytest.param(
+            '[common]\nincludes = ["sub/a/external[!x]*.py"]\n',
+            ["sub/a/external/sub.py"],
+            ["sub/a/external/sub.py"],
+            id="negated-charclass-can-match-slash",
+        ),
+        pytest.param(
+            '[common]\nincludes = ["sub/a/external/**/*.py", "!sub/a/external[!x]"]\n',
+            ["sub/a/external/sub.py"],
+            ["sub/a/external/sub.py"],
+            id="charclass-negation-does-not-cover-subtree",
+        ),
+    ],
+)
+def test_files_for_keeps_selected_files_in_external_symlink(
+    tmp_path: Path,
+    toml: str,
+    expected_dep: list[str],
+    expected_readability: list[str],
+) -> None:
+    from code_health.core.config import load_config
+
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(toml, encoding="utf-8")
+    cfg = load_config(repo)
+    ctx = load_scan_context(repo, cfg, detect_git_environment(repo, no_gitignore=True))
+    assert ctx.files_for("dependency-direction") == expected_dep
+    assert ctx.files_for("readability") == expected_readability
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                '[common]\nincludes = ["/"]\n'
+                'excludes = ["sub/a/external/", "!sub/a/*"]\n',
+                None,
+            ),
+            id="partial-exclude-negation-keeps-subtree-excluded",
+        ),
+        pytest.param(
+            (
+                '[common]\nincludes = ["/"]\n',
+                '[common]\nincludes = ["!a/external/**"]\n',
+            ),
+            id="child-layer-whole-subtree-negation-cancels-root-slash",
+        ),
+        pytest.param(
+            ('[common]\nincludes = ["/", "!**/"]\n', None),
+            id="bang-double-star-slash-cancels-slash-include",
+        ),
+        pytest.param(
+            ('[common]\nincludes = ["*.py", "!**/*.py"]\n', None),
+            id="equivalent-regex-negation-cancels-positive",
+        ),
+    ],
+)
+def test_unreadable_external_symlink_is_not_descended(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str | None],
+) -> None:
+    root_toml, sub_toml = case
+    repo, _outside = _repo_with_external_symlink(tmp_path)
+    (repo / ".code-health.toml").write_text(root_toml, encoding="utf-8")
+    if sub_toml is not None:
+        (repo / "sub" / ".code-health.toml").write_text(sub_toml, encoding="utf-8")
+
+    files = _assert_external_symlink_not_descended(repo, monkeypatch, "sub/a/external")
+    # None of these configurations can select any file inside sub/a/external,
+    # and traversal must never raise PermissionError (exit 4) on it.
+    expected_sub_a = ["sub/a/main.py"] if "excludes" in root_toml or sub_toml else []
+    assert [p for p in files if p.startswith("sub/a/")] == expected_sub_a
