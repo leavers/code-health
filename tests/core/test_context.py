@@ -294,7 +294,7 @@ def test_nested_only_config_preserves_root_default_common_excludes(
         tmp_path, config, detect_git_environment(tmp_path, no_gitignore=False)
     )
     assert ctx.files_for("common") == ["src/app.py"]
-    assert ctx.files_for("alpha-rule") == ["src/app.py"]
+    assert ctx.files_for("alpha-rule") == []
     assert ctx.section_for("alpha-rule", "src/app.py").enabled is False
     assert ctx.section_for("alpha-rule", "sub/file.py").enabled is True
 
@@ -649,3 +649,137 @@ def test_local_rules_broken_symlink_never_causes_error(tmp_path: Path) -> None:
         detect_git_environment(repo, no_gitignore=True),
     )
     assert ctx.files_for("common") == [".code-health.toml", "main.py"]
+
+
+def test_nested_disable_and_reenable_govern_files_for(tmp_path: Path) -> None:
+    """Governing layer ``enabled`` gates files_for and nested re-enable works."""
+    (tmp_path / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "nested" / "inherit").mkdir(parents=True)
+    (tmp_path / "nested" / "re").mkdir(parents=True)
+    (tmp_path / "nested" / "disabled.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "nested" / "inherit" / "off.py").write_text("x = 3\n", encoding="utf-8")
+    (tmp_path / "nested" / "re" / "on.py").write_text("x = 4\n", encoding="utf-8")
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["**/*.py"]\n[alpha-rule]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "nested" / ".code-health.toml").write_text(
+        "[alpha-rule]\nenabled = false\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "nested" / "inherit" / ".code-health.toml").write_text(
+        "[alpha-rule]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "nested" / "re" / ".code-health.toml").write_text(
+        "[alpha-rule]\nenabled = true\n",
+        encoding="utf-8",
+    )
+
+    ctx = load_scan_context(
+        tmp_path,
+        load_config(tmp_path, OPTIONS),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx.files_for("alpha-rule") == ["nested/re/on.py", "root.py"]
+    expected_all = [
+        "nested/disabled.py",
+        "nested/inherit/off.py",
+        "nested/re/on.py",
+        "root.py",
+    ]
+    assert ctx.files_for("common") == expected_all
+    assert [p for p in ctx.unfiltered_paths() if p.endswith(".py")] == expected_all
+
+
+def test_nested_only_rule_does_not_leak_to_root(tmp_path: Path) -> None:
+    """A rule configured only in a nested directory selects no root files."""
+    (tmp_path / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "ok.py").write_text("x = 2\n", encoding="utf-8")
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["**/*.py"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[alpha-rule]\n",
+        encoding="utf-8",
+    )
+
+    ctx = load_scan_context(
+        tmp_path,
+        load_config(tmp_path, OPTIONS),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx.files_for("alpha-rule") == ["sub/ok.py"]
+    assert ctx.files_for("common") == ["root.py", "sub/ok.py"]
+    assert [p for p in ctx.unfiltered_paths() if p.endswith(".py")] == [
+        "root.py",
+        "sub/ok.py",
+    ]
+
+
+def test_disabled_layer_skips_broken_symlink_before_error(tmp_path: Path) -> None:
+    """Broken symlinks in a disabled layer are skipped without ExecutionError."""
+    (tmp_path / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "broken.py").symlink_to(tmp_path / "missing.py")
+    (tmp_path / "root_broken.py").symlink_to(tmp_path / "missing.py")
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[alpha-rule]\nincludes = ["root.py", "nested/broken.py"]\n'
+        '[beta-rule]\nincludes = ["root_broken.py"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "nested" / ".code-health.toml").write_text(
+        "[alpha-rule]\nenabled = false\n[beta-rule]\n",
+        encoding="utf-8",
+    )
+
+    ctx = load_scan_context(
+        tmp_path,
+        load_config(tmp_path, OPTIONS),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx.files_for("alpha-rule") == ["root.py"]
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nincludes = ["root_broken.py", "root.py"]\n',
+        encoding="utf-8",
+    )
+    ctx_missing_root = load_scan_context(
+        tmp_path,
+        load_config(tmp_path, OPTIONS),
+        detect_git_environment(tmp_path, no_gitignore=False),
+    )
+    assert ctx_missing_root.files_for("alpha-rule") == []
+    assert ctx_missing_root.files_for("beta-rule") == []
+
+
+def test_unlayered_disabled_rule_and_manual_nested_layer(tmp_path: Path) -> None:
+    """Disabled unlayered rules and manual nested-only layers do not leak."""
+    from code_health.core.config import Config
+
+    (tmp_path / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "ok.py").write_text("x = 2\n", encoding="utf-8")
+
+    git_env = detect_git_environment(tmp_path, no_gitignore=True)
+    unlayered = load_scan_context(
+        tmp_path,
+        parse_config({"alpha-rule": {"enabled": False}}, OPTIONS),
+        git_env,
+    )
+    assert unlayered.files_for("alpha-rule") == []
+
+    root_cfg = parse_config({"common": {"includes": ["**/*.py"]}}, OPTIONS)
+    nested_cfg = parse_config({"alpha-rule": {}}, OPTIONS)
+    manual = load_scan_context(
+        tmp_path,
+        Config(layers=[("", root_cfg), ("nested", nested_cfg)]),
+        git_env,
+    )
+    assert manual.files_for("alpha-rule") == ["nested/ok.py"]
+    assert manual.files_for("common") == ["nested/ok.py", "root.py"]

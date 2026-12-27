@@ -49,7 +49,12 @@ class Context[T]:
 
     @property
     def config(self) -> T:
-        """Return the merged settings section for this rule."""
+        """Return the root-layer settings section for this rule."""
+        return _section_from(self._scan.root_config, self._name)
+
+    @property
+    def merged_config(self) -> T:
+        """Return settings merged across all layers for legacy global analysis."""
         return _section_from(self._scan.config, self._name)
 
     def config_for(self, path: str) -> T:

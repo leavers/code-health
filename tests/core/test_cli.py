@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -304,3 +306,294 @@ def test_disabled_rule_behavior_and_preflight_hook(tmp_path: Path, capsys) -> No
     (tmp_path / ".code-health.toml").write_text("[alpha-rule]\n", encoding="utf-8")
     assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 2
     assert "missing external tool" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("jobs", ["1", "2"])
+def test_subprocess_rule_system_exit_zero_emits_incomplete_report(
+    tmp_path: Path, jobs: str
+) -> None:
+    write_rule_package(
+        tmp_path,
+        "exit-rule",
+        rule_source=(
+            "from code_health.rules import Task\n\n\n"
+            "class Rule(Task):\n"
+            "    def run(self, ctx):\n"
+            "        raise SystemExit(0)\n"
+        ),
+    )
+    write_rule_package(tmp_path, "ok-rule")
+    (tmp_path / ".code-health.toml").write_text(
+        "[exit-rule]\n\n[ok-rule]\n", encoding="utf-8"
+    )
+    env = os.environ.copy()
+    env.pop("CODE_HEALTH_SERIAL", None)
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    env["PYTHONPATH"] = str(src_root)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from code_health.cli import main; "
+                "raise SystemExit(main(sys.argv[1:]))"
+            ),
+            "check",
+            str(tmp_path),
+            "--allow-rules",
+            "--no-gitignore",
+            "--jobs",
+            jobs,
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 4, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "incomplete"
+    assert list(payload["blockers"]) == ["exit-rule", "ok-rule"]
+    assert any("exited unexpectedly" in err for err in payload["errors"])
+
+
+@pytest.mark.parametrize(
+    "phase,rule_source",
+    [
+        ("import", "raise SystemExit(0)\n"),
+        (
+            "config",
+            (
+                "from dataclasses import dataclass\n"
+                "from code_health.rules import Options, Result, Task\n\n"
+                "@dataclass\n"
+                "class Settings(Options):\n"
+                "    def validate(self):\n"
+                "        raise SystemExit(0)\n\n"
+                "class Rule(Task):\n"
+                "    options_type = Settings\n"
+                "    def run(self, ctx):\n"
+                "        return Result()\n"
+            ),
+        ),
+        (
+            "init",
+            (
+                "from code_health.rules import Result, Task\n\n"
+                "class Rule(Task):\n"
+                "    def __init__(self):\n"
+                "        raise SystemExit(0)\n"
+                "    def run(self, ctx):\n"
+                "        return Result()\n"
+            ),
+        ),
+        (
+            "preflight",
+            (
+                "from code_health.rules import Result, Task\n\n"
+                "class Rule(Task):\n"
+                "    def preflight(self, ctx):\n"
+                "        raise SystemExit(0)\n"
+                "    def run(self, ctx):\n"
+                "        return Result()\n"
+            ),
+        ),
+    ],
+)
+def test_rule_system_exit_during_load_config_init_preflight_returns_four(
+    tmp_path: Path,
+    capsys,
+    phase: str,
+    rule_source: str,
+) -> None:
+    repo = tmp_path / phase
+    write_rule_package(repo, "exit-rule", rule_source=rule_source)
+    (repo / ".code-health.toml").write_text("[exit-rule]\n", encoding="utf-8")
+    rc = main(["check", str(repo), "--allow-rules", "--no-gitignore", "--jobs", "1"])
+    assert rc == 4
+    err = capsys.readouterr().err
+    assert "exited unexpectedly" in err
+
+
+def test_cli_preserves_keyboard_interrupt_as_interrupted(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    def raise_interrupt(_options: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("code_health.cli.run", raise_interrupt)
+    assert main(["check", str(tmp_path)]) == 4
+    assert "interrupted" in capsys.readouterr().err
+
+
+def _default_disabled_source(run_sentinel: Path) -> str:
+    return (
+        "from dataclasses import dataclass\n"
+        "from pathlib import Path\n"
+        "from code_health.rules import Options, Result, Task\n\n"
+        "@dataclass\n"
+        "class Settings(Options):\n"
+        "    enabled: bool = False\n\n"
+        "class Rule(Task):\n"
+        "    options_type = Settings\n"
+        "    def run(self, ctx):\n"
+        f"        Path({str(run_sentinel)!r}).write_text('ran')\n"
+        "        return Result()\n"
+    )
+
+
+def test_explicit_selection_skips_unselected_import_and_hooks(
+    tmp_path: Path, capsys
+) -> None:
+    broken_sentinel = tmp_path / "broken_imported.txt"
+    off_sentinel = tmp_path / "default_off_imported.txt"
+    off_ran = tmp_path / "default_off_ran.txt"
+    write_rule_package(tmp_path, "ok-rule")
+    broken_dir = write_rule_package(
+        tmp_path, "broken-rule", "raise RuntimeError('must not import')\n"
+    )
+    write_sentinel_init(broken_dir, broken_sentinel)
+    (broken_dir / "rule.py").unlink()
+    off_dir = write_rule_package(
+        tmp_path, "default-off", _default_disabled_source(off_ran)
+    )
+    write_sentinel_init(off_dir, off_sentinel)
+    (tmp_path / ".code-health.toml").write_text(
+        "[ok-rule]\n\n[broken-rule]\nunknown-opt = 1\n\n[default-off]\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        main(["check", "ok-rule", str(tmp_path), "--allow-rules", "--no-gitignore"])
+        == 0
+    )
+    assert not broken_sentinel.exists()
+    assert not off_sentinel.exists()
+    assert not off_ran.exists()
+
+    # Preflight still validates manifests for all configured rules.
+    (broken_dir / "rule.toml").unlink()
+    assert (
+        main(["check", "ok-rule", str(tmp_path), "--allow-rules", "--no-gitignore"])
+        == 2
+    )
+    assert "unknown rule broken-rule" in capsys.readouterr().err
+
+
+def test_globally_disabled_rules_skip_import_and_reject_explicit(
+    tmp_path: Path, capsys
+) -> None:
+    off_sentinel = tmp_path / "off_imported.txt"
+    nested_sentinel = tmp_path / "nested_off_imported.txt"
+    write_rule_package(tmp_path, "ok-rule")
+    off_dir = write_rule_package(tmp_path, "off-rule")
+    write_sentinel_init(off_dir, off_sentinel)
+    (off_dir / "rule.py").unlink()
+    nested_dir = write_rule_package(tmp_path, "nested-off")
+    write_sentinel_init(nested_dir, nested_sentinel)
+    (nested_dir / "rule.py").unlink()
+    (tmp_path / ".code-health.toml").write_text(
+        "[ok-rule]\n\n[off-rule]\nenabled = false\n", encoding="utf-8"
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[off-rule]\nlimit = 2\n\n[nested-off]\nenabled = false\n", encoding="utf-8"
+    )
+
+    assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 0
+    assert not off_sentinel.exists()
+    assert not nested_sentinel.exists()
+
+    for rule_name in ("off-rule", "nested-off"):
+        assert (
+            main(["check", rule_name, str(tmp_path), "--allow-rules", "--no-gitignore"])
+            == 2
+        )
+        assert "disabled" in capsys.readouterr().err
+    assert not off_sentinel.exists()
+    assert not nested_sentinel.exists()
+
+
+def test_nested_only_and_reenabled_rules_run(tmp_path: Path, capsys) -> None:
+    write_rule_package(tmp_path, "reenabled-rule", blocker_rule_source("re-on"))
+    write_rule_package(tmp_path, "nested-only", blocker_rule_source("nested"))
+    (tmp_path / ".code-health.toml").write_text(
+        "[reenabled-rule]\nenabled = false\n", encoding="utf-8"
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        "[reenabled-rule]\nenabled = true\n\n[nested-only]\n", encoding="utf-8"
+    )
+
+    rc, payload = _run_json(tmp_path, capsys)
+    assert rc == 1
+    assert list(payload["blockers"]) == ["reenabled-rule", "nested-only"]
+
+
+def test_default_disabled_rule_skipped_and_rejected_explicitly(
+    tmp_path: Path, capsys
+) -> None:
+    ran = tmp_path / "ran.txt"
+    write_rule_package(tmp_path, "default-off", _default_disabled_source(ran))
+    (tmp_path / ".code-health.toml").write_text("[default-off]\n", encoding="utf-8")
+
+    assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 0
+    assert not ran.exists()
+
+    assert (
+        main(["check", "default-off", str(tmp_path), "--allow-rules", "--no-gitignore"])
+        == 2
+    )
+    assert "disabled" in capsys.readouterr().err
+    assert not ran.exists()
+
+
+def test_unselected_invalid_enabled_type_rejected_without_import(
+    tmp_path: Path, capsys
+) -> None:
+    ok_sentinel = tmp_path / "ok.txt"
+    other_sentinel = tmp_path / "other.txt"
+    write_sentinel_init(write_rule_package(tmp_path, "ok-rule"), ok_sentinel)
+    write_sentinel_init(write_rule_package(tmp_path, "other-rule"), other_sentinel)
+    (tmp_path / ".code-health.toml").write_text(
+        '[ok-rule]\n\n[other-rule]\nenabled = "false"\n', encoding="utf-8"
+    )
+
+    assert (
+        main(["check", "ok-rule", str(tmp_path), "--allow-rules", "--no-gitignore"])
+        == 2
+    )
+    assert "boolean" in capsys.readouterr().err
+    assert not ok_sentinel.exists()
+    assert not other_sentinel.exists()
+
+
+def test_all_disabled_validates_common_and_reads_config_once(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    sentinel = tmp_path / "off.txt"
+    write_sentinel_init(write_rule_package(tmp_path, "off-rule"), sentinel)
+    cfg = tmp_path / ".code-health.toml"
+    cfg.write_text(
+        '[off-rule]\nenabled = false\n[common]\nexcludes = ["  "]\n', encoding="utf-8"
+    )
+    assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 2
+    assert "non-empty" in capsys.readouterr().err
+    assert not sentinel.exists()
+
+    cfg.write_text("[off-rule]\nenabled = false\n", encoding="utf-8")
+    from code_health.core import config as config_mod
+
+    orig_read = config_mod._read_toml_file
+    calls: list[Path] = []
+
+    def counting_read(path: Path) -> dict[str, object]:
+        calls.append(path)
+        return orig_read(path)
+
+    monkeypatch.setattr(config_mod, "_read_toml_file", counting_read)
+    assert main(["check", str(tmp_path), "--allow-rules", "--no-gitignore"]) == 0
+    assert calls == [cfg.resolve()]
+    assert not sentinel.exists()

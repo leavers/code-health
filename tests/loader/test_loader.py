@@ -146,6 +146,17 @@ def test_discover_rejects_invalid_manifests(
         discover(tmp_path)
 
 
+def test_discover_rejects_invalid_utf8_manifest_with_path(tmp_path: Path) -> None:
+    rule_dir = tmp_path / ".code-health" / "rules" / "code_health_rules" / "bad"
+    rule_dir.mkdir(parents=True)
+    manifest_path = rule_dir / "rule.toml"
+    manifest_path.write_bytes(b"\xff")
+
+    with pytest.raises(ConfigError) as exc_info:
+        discover(tmp_path)
+    assert str(manifest_path) in str(exc_info.value)
+
+
 def test_discover_rejects_broken_symlinks_and_non_dir_roots(tmp_path: Path) -> None:
     dot_file = tmp_path / "dot_file"
     dot_file.mkdir()

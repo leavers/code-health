@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
+import pickle
 import signal
 import struct
 import subprocess
@@ -19,10 +20,11 @@ from flexexecutor import BrokenProcessPool
 
 from code_health.core.config import Config
 from code_health.core.context import ScanContext
-from code_health.core.errors import ConfigError, ExecutionError
+from code_health.core.errors import ConfigError, ExecutionError, UsageError
 from code_health.preflight import GitEnvironment
 from code_health.scheduler import run_tasks
 from code_health.scheduler import runner as scheduler_runner
+from code_health.scheduler.worker import execute_callable
 from tests.scheduler.tasks import (
     CatchUnpicklableSpawnTask,
     DeepChainTask,
@@ -35,11 +37,16 @@ from tests.scheduler.tasks import (
     OverlapParentTask,
     PidTask,
     RaiseConfigErrorTask,
+    RaiseGeneratorExitTask,
+    RaiseKeyboardInterruptTask,
     RaiseRuntimeTask,
+    RaiseUnpicklableConfigErrorTask,
     RePickleFailRootTask,
     SpawningReducerRoot,
     SpawnThenRaiseTask,
     SwallowChildFailureRootTask,
+    SystemExitPickleResultTask,
+    SystemExitTask,
     UncaughtUnpicklableSpawnTask,
     UnpicklableResultAfterSpawnTask,
     UnpicklableTask,
@@ -541,3 +548,85 @@ def test_shutdown_workers_prefers_public_executor_methods() -> None:
     assert events[0] == "terminate_workers"
     assert "kill_workers" in events
     assert "shutdown" not in events
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_system_exit_returns_incomplete_not_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: int
+) -> None:
+    monkeypatch.delenv("CODE_HEALTH_SERIAL", raising=False)
+    scan = _make_scan(tmp_path)
+    results = run_tasks(
+        {
+            "exit-zero": SystemExitTask(0),
+            "exit-two": SystemExitTask(2),
+            "child-exit": SwallowChildFailureRootTask(SystemExitTask(0)),
+            "gen-exit": RaiseGeneratorExitTask(),
+            "ok": ValueTask("fine"),
+        },
+        scan,
+        jobs=jobs,
+    )
+    assert results["exit-zero"].incomplete
+    assert any("exited unexpectedly" in err for err in results["exit-zero"].errors)
+    assert results["exit-two"].incomplete
+    assert any("2" in err for err in results["exit-two"].errors)
+    assert results["child-exit"].incomplete
+    assert any("exited unexpectedly" in err for err in results["child-exit"].errors)
+    assert results["gen-exit"].incomplete
+    assert any("GeneratorExit" in err for err in results["gen-exit"].errors)
+    assert not results["ok"].incomplete
+    assert results["ok"].data == "fine"
+
+
+def test_system_exit_in_result_pickle_and_os_exit_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODE_HEALTH_SERIAL", raising=False)
+    scan = _make_scan(tmp_path)
+    res_pickle = run_tasks({"bad": SystemExitPickleResultTask()}, scan, jobs=2)
+    assert res_pickle["bad"].incomplete
+    assert any("exited unexpectedly" in err for err in res_pickle["bad"].errors)
+
+    res_os_exit = run_tasks({"zero": HardExitTask(delay=0.05, code=0)}, scan, jobs=2)
+    assert res_os_exit["zero"].incomplete
+    assert res_os_exit["zero"].errors
+
+
+def test_keyboard_interrupt_preserved_in_worker_and_serial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def raise_interrupt() -> object:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        execute_callable("r", raise_interrupt, lambda: 0)
+
+    monkeypatch.delenv("CODE_HEALTH_SERIAL", raising=False)
+    scan = _make_scan(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        run_tasks({"ki": RaiseKeyboardInterruptTask()}, scan, jobs=1)
+
+
+def test_unpicklable_fatal_errors_normalized_for_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class LocalUsageError(UsageError):
+        def __init__(self, msg: str) -> None:
+            super().__init__(msg)
+            self.lock = threading.Lock()
+
+    def raise_usage() -> object:
+        raise LocalUsageError("bad usage")
+
+    outcome = execute_callable("r", raise_usage, lambda: 0)
+    assert type(outcome.fatal) is UsageError
+    assert str(outcome.fatal) == "bad usage"
+    restored = pickle.loads(pickle.dumps(outcome))
+    assert type(restored.fatal) is UsageError
+    assert str(restored.fatal) == "bad usage"
+
+    monkeypatch.delenv("CODE_HEALTH_SERIAL", raising=False)
+    scan = _make_scan(tmp_path)
+    with pytest.raises(ConfigError, match="unpicklable config fatal"):
+        run_tasks({"cfg-local": RaiseUnpicklableConfigErrorTask()}, scan, jobs=2)

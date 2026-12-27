@@ -47,7 +47,7 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 
 ## Constraints
 
-- Configuration file is `.code-health.toml` (legacy `code-health.toml` is rejected with exit 2); nested `.code-health.toml` files apply to their subtree. Declare each rule explicitly at the root.
+- Configuration file is `.code-health.toml` (legacy `code-health.toml` is rejected with exit 2); nested `.code-health.toml` files apply to their subtree. Declare each rule explicitly at the root or in the subtree where it should run.
 
 - Python version is pinned to `>=3.15, <3.16` (see `.python-version` and `pyproject.toml`).
 - Keep concrete algorithms, settings, dependencies and tests in the external rules package. See [the rule guide](docs/rules.md).

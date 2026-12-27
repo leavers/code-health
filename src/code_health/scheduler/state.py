@@ -4,7 +4,86 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from code_health.core.models import Result
+from code_health.core.models import Coverage, Result
+
+
+@dataclass(slots=True)
+class _StickyDiagnostics:
+    """Diagnostics that must survive custom reducer waves without duplication."""
+
+    errors: list[str] = field(default_factory=list)
+    incomplete: bool = False
+    missing: list[str] = field(default_factory=list)
+    lang_missing: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def _apply_coverage(self, result: Result) -> None:
+        """Merge sticky parse-coverage diagnostics without double-counting files."""
+        if result.coverage is None:
+            result.coverage = Coverage(
+                languages={
+                    lang: dict(bucket) for lang, bucket in self.lang_missing.items()
+                },
+                missing=list(self.missing),
+            )
+            return
+        seen = set(result.coverage.missing)
+        for path in self.missing:
+            if path not in seen:
+                result.coverage.missing.append(path)
+                seen.add(path)
+        for lang, bucket in self.lang_missing.items():
+            target = result.coverage.languages.get(lang)
+            if target is None:
+                result.coverage.languages[lang] = dict(bucket)
+            else:
+                target["missing"] = max(target.get("missing", 0), bucket["missing"])
+
+    def apply(self, result: Result) -> None:
+        """Attach missing errors, incomplete flag, and parse diagnostics."""
+        seen_errors = set(result.errors)
+        for error in self.errors:
+            if error not in seen_errors:
+                result.errors.append(error)
+                seen_errors.add(error)
+        if self.incomplete:
+            result.incomplete = True
+        if self.missing or self.lang_missing:
+            self._apply_coverage(result)
+
+
+def _record_coverage_sticky(
+    cov: Coverage, missing_seen: set[str], sticky: _StickyDiagnostics
+) -> None:
+    """Accumulate missing paths and per-language missing counts from ``cov``."""
+    for path in cov.missing:
+        if path not in missing_seen:
+            sticky.missing.append(path)
+            missing_seen.add(path)
+    for lang, bucket in cov.languages.items():
+        missing_count = bucket.get("missing", 0)
+        if missing_count > 0:
+            target = sticky.lang_missing.setdefault(lang, {"files": 0, "missing": 0})
+            target["files"] += bucket.get("files", 0)
+            target["missing"] += missing_count
+
+
+def _capture_sticky(results: list[Result]) -> _StickyDiagnostics | None:
+    """Return sticky diagnostics from ``results``, or None when all are clean."""
+    sticky = _StickyDiagnostics()
+    error_seen: set[str] = set()
+    missing_seen: set[str] = set()
+    for item in results:
+        for error in item.errors:
+            if error not in error_seen:
+                sticky.errors.append(error)
+                error_seen.add(error)
+        if item.incomplete:
+            sticky.incomplete = True
+        if item.coverage is not None:
+            _record_coverage_sticky(item.coverage, missing_seen, sticky)
+    if sticky.errors or sticky.incomplete or sticky.missing or sticky.lang_missing:
+        return sticky
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +112,7 @@ class Node:
     children: dict[int, int] = field(default_factory=dict)
     pending_children: int = 0
     own_result: Result | None = None
+    sticky: _StickyDiagnostics | None = None
     in_reducer: bool = False
     failed: bool = False
     final_result: Result | None = None
@@ -125,10 +205,20 @@ class SchedulerState:
         node = self.nodes[node_id]
         if node.done or node.wave != wave:
             return
+        result = outcome.result
+        if node.sticky is not None and result is not None:
+            node.sticky.apply(result)
+            node.sticky = None
         node.outcome_received = True
         node.expected_spawns = outcome.spawned_count
-        node.own_result = outcome.result
+        node.own_result = result
         node.failed = outcome.failed
+
+    def _release_children(self, node: Node) -> None:
+        """Free collected child nodes so merged results are not retained."""
+        for child_id in node.children.values():
+            self.nodes.pop(child_id, None)
+        node.children.clear()
 
     def _ordered_children(self, node: Node) -> tuple[list[Result], bool]:
         """Return final child results in spawn order and whether any failed."""
@@ -175,9 +265,14 @@ class SchedulerState:
         self, node: Node, result: Result, *, failed: bool = False
     ) -> list[tuple[Node, list[Result]]]:
         """Mark ``node`` done with ``result`` and propagate readiness upward."""
+        if node.sticky is not None:
+            node.sticky.apply(result)
+            node.sticky = None
         node.done = True
         node.failed = node.failed or failed
+        node.own_result = None
         node.final_result = result
+        self._release_children(node)
         if node.parent_id is None:
             return []
         parent = self.nodes[node.parent_id]
@@ -185,6 +280,32 @@ class SchedulerState:
             return []
         parent.pending_children -= 1
         return self.drain_ready([parent.node_id])
+
+    def _apply_final_diagnostics(
+        self, node: Node, final: Result, *, child_failed: bool
+    ) -> None:
+        """Apply child-failure and sticky diagnostics before storing ``final``."""
+        if child_failed and not final.incomplete:
+            final.incomplete = True
+        if node.sticky is not None:
+            node.sticky.apply(final)
+            node.sticky = None
+
+    def _finish_ready_node(
+        self, node: Node, final: Result, *, child_failed: bool
+    ) -> int | None:
+        """Finalize a ready wave and return its parent id when newly unblocked."""
+        self._apply_final_diagnostics(node, final, child_failed=child_failed)
+        node.done = True
+        node.own_result = None
+        node.final_result = final
+        if node.parent_id is None:
+            return None
+        parent = self.nodes[node.parent_id]
+        if parent.wave == node.parent_wave and not parent.done:
+            parent.pending_children -= 1
+            return parent.node_id
+        return None
 
     def drain_ready(self, start_ids: list[int]) -> list[tuple[Node, list[Result]]]:
         """Iteratively advance ready nodes and return reducer waves to run."""
@@ -196,25 +317,23 @@ class SchedulerState:
                 continue
             own = node.own_result if node.own_result is not None else Result()
             children, child_failed = self._ordered_children(node)
+            self._release_children(node)
             if child_failed:
                 # Never let a parent reducer swallow a crashed child or
                 # serialization failure; propagate diagnostics upward instead.
                 node.failed = True
             if self._should_reduce(node, own):
+                # Keep the user reducer for explicit errors/incomplete/missing
+                # coverage so rules can still process good sibling data, then
+                # re-apply sticky diagnostics to the reducer's return value.
+                node.sticky = _capture_sticky([own, *children])
                 node.begin_reducer_wave()
                 to_reduce.append((node, children))
                 continue
             final = Result.merge([own, *children]) if children else own
-            if child_failed and not final.incomplete:
-                final.incomplete = True
-            node.done = True
-            node.final_result = final
-            if node.parent_id is None:
-                continue
-            parent = self.nodes[node.parent_id]
-            if parent.wave == node.parent_wave and not parent.done:
-                parent.pending_children -= 1
-                worklist.append(parent.node_id)
+            parent_id = self._finish_ready_node(node, final, child_failed=child_failed)
+            if parent_id is not None:
+                worklist.append(parent_id)
         return to_reduce
 
     def fail_unfinished_roots(self, message: str) -> None:

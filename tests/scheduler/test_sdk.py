@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from code_health import rules
 from code_health.core import models
+from code_health.core.config import load_config
+from code_health.core.context import load_scan_context
 from code_health.rules import (
     Blocker,
     ConfigError,
@@ -131,13 +134,17 @@ def test_options_and_task_defaults() -> None:
 def test_context_delegation_and_spawn_validation(tmp_path: Path) -> None:
     root_opts = Options(includes=["src/**"])
     sub_opts = Options(includes=["sub/**"])
+    merged_opts = Options(includes=["src/**", "sub/**"])
     root_cfg = SimpleNamespace(sections={"my-rule": root_opts}, layers=[])
     sub_cfg = SimpleNamespace(sections={"my-rule": sub_opts}, layers=[])
-    root_cfg.layers = [("", root_cfg), ("sub", sub_cfg)]
+    merged_cfg = SimpleNamespace(
+        sections={"my-rule": merged_opts},
+        layers=[("", root_cfg), ("sub", sub_cfg)],
+    )
 
     class FakeScan:
         repo = tmp_path
-        config = root_cfg
+        config = merged_cfg
         root_config = root_cfg
 
         def section_for(self, name: str, rel: str) -> Options:
@@ -167,6 +174,9 @@ def test_context_delegation_and_spawn_validation(tmp_path: Path) -> None:
     )
     assert ctx.repo == tmp_path
     assert ctx.config is root_opts
+    assert ctx.merged_config is merged_opts
+    assert ctx.config is not ctx.merged_config
+    assert ctx.config_for("top.py") is root_opts
     assert ctx.config_for("sub/x.py") is sub_opts
     assert ctx.layers == [("", root_opts), ("sub", sub_opts)]
     assert ctx.governing_base("sub/x.py") == "sub"
@@ -199,3 +209,70 @@ def test_context_delegation_and_spawn_validation(tmp_path: Path) -> None:
     )
     with pytest.raises(KeyError, match="my-rule"):
         _ = legacy_ctx.config
+    with pytest.raises(KeyError, match="my-rule"):
+        _ = legacy_ctx.merged_config
+
+
+def test_context_root_layer_and_merged_config_distinct(tmp_path: Path) -> None:
+    @dataclass(slots=True)
+    class LayeredSettings(Options):
+        threshold: int = 10
+        tags: list[str] = field(default_factory=list)
+
+        @classmethod
+        def merge(cls, parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
+            merged = dict(parent)
+            for key, value in child.items():
+                prior = merged.get(key)
+                if key == "tags" and isinstance(value, list):
+                    merged[key] = [*(prior if isinstance(prior, list) else []), *value]
+                else:
+                    merged[key] = value
+            return merged
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[sample-rule]\nthreshold = 10\ntags = ["root"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".code-health.toml").write_text(
+        '[sample-rule]\nthreshold = 2\ntags = ["sub"]\n',
+        encoding="utf-8",
+    )
+    scan = load_scan_context(
+        tmp_path, load_config(tmp_path, {"sample-rule": LayeredSettings})
+    )
+    ctx: Context[LayeredSettings] = Context(scan, "sample-rule", lambda _tasks: None)
+
+    assert ctx.config.threshold == 10
+    assert ctx.config.tags == ["root"]
+    assert ctx.config_for("top.py").threshold == 10
+    assert ctx.config_for("top.py").tags == ["root"]
+    assert ctx.config_for("sub/a.py").threshold == 2
+    assert ctx.config_for("sub/a.py").tags == ["root", "sub"]
+    assert [(b, s.threshold, s.tags) for b, s in ctx.layers] == [
+        ("", 10, ["root"]),
+        ("sub", 2, ["root", "sub"]),
+    ]
+    assert ctx.merged_config.threshold == 2
+    assert ctx.merged_config.tags == ["root", "sub"]
+
+    nested_only = tmp_path / "nested_only"
+    (nested_only / "only").mkdir(parents=True)
+    (nested_only / "only" / ".code-health.toml").write_text(
+        '[sample-rule]\nthreshold = 7\ntags = ["nested"]\n',
+        encoding="utf-8",
+    )
+    nested_scan = load_scan_context(
+        nested_only, load_config(nested_only, {"sample-rule": LayeredSettings})
+    )
+    nested_ctx: Context[LayeredSettings] = Context(
+        nested_scan, "sample-rule", lambda _tasks: None
+    )
+    assert nested_ctx.config.enabled is False
+    assert nested_ctx.config.threshold == 10
+    assert nested_ctx.config_for("only/a.py").enabled is True
+    assert nested_ctx.config_for("only/a.py").threshold == 7
+    assert nested_ctx.merged_config.enabled is True
+    assert nested_ctx.merged_config.threshold == 7
+    assert nested_ctx.merged_config.tags == ["nested"]

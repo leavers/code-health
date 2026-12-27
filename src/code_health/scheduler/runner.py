@@ -302,6 +302,7 @@ class _ParallelCoordinator:
             self._mark_broken(f"worker pool failed: {error}")
             return []
         self.in_flight += 1
+        current.own_result = None
         future.add_done_callback(
             lambda fut, nid=current.node_id, w=current.wave: self._on_done(nid, w, fut)
         )
@@ -412,6 +413,12 @@ class _ParallelCoordinator:
                 raise outcome.fatal
             if self.pool_broken:
                 return
+            if outcome.failed and outcome.spawned_count == 0:
+                # Close the race where a worker wrote spawn IPC frames before
+                # returning an outcome that failed to unpickle in the parent.
+                self._drain_spawns()
+                if self.pool_broken:
+                    return
             self.state.record_outcome(node_id, wave, outcome)
             self._advance([node_id])
 
@@ -481,16 +488,16 @@ def _run_parallel(
     coordinator = _ParallelCoordinator(executor, spawn_queue, state)
     try:
         coordinator.run(initial)
+        if not coordinator.pool_broken:
+            executor.shutdown(wait=True)
     except BaseException:
         _shutdown_workers(executor)
-        coordinator.close()
         raise
-
-    if coordinator.pool_broken:
-        _shutdown_workers(executor)
     else:
-        executor.shutdown(wait=True)
-    coordinator.close()
+        if coordinator.pool_broken:
+            _shutdown_workers(executor)
+    finally:
+        coordinator.close()
     return state.collect_results(root_names)
 
 

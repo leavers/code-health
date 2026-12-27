@@ -5,8 +5,6 @@ set dotenv-filename := ".agents/local/.env"
 
 mod rules 'rules.just'
 
-rules_dir := env("CODE_HEALTH_RULES_DIR", ".code-health/rules")
-
 # List all available commands.
 [default]
 default:
@@ -37,7 +35,7 @@ build:
 
 # Run code-health self-check using the rules project runtime and this SDK.
 health *args:
-    @uv run --project "{{rules_dir}}" --locked --no-dev --with-editable "{{justfile_directory()}}" python -m code_health check --allow-rules "$@"
+    @uv run --project .code-health/rules --locked --no-dev --with-editable "{{justfile_directory()}}" python -m code_health check --allow-rules "$@"
 
 # Run all checks matching CI (format, lint, type check, tests, build, self-check).
 check: check-format lint test build health

@@ -268,12 +268,59 @@ def test_rejects_unknown_reserved_custom_and_invalid_section_names(
         parse_config({"alpha_rule": {}}, OPTIONS)
     with pytest.raises(ConfigError, match="dataclass"):
         parse_config({"not-dc": {}}, {"not-dc": dict})
+    invalid_options: tuple[Any, ...] = (SimpleSettings(), None, 123)
+    for bad_options in invalid_options:
+        with pytest.raises(ConfigError, match="dataclass"):
+            parse_config({"not-dc": {}}, {"not-dc": bad_options})
 
     (tmp_path / ".code-health.toml").write_text(
         '[custom-checks.foo]\ncommand = ["true"]\n', encoding="utf-8"
     )
     with pytest.raises(ConfigError, match="custom-checks"):
         configured_names(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        (".code-health.toml", b"[alpha-rule]\n\xff = 1\n"),
+        ("sub/.code-health.toml", b"\xff"),
+        ("sub/.code-health.toml", b"not valid toml = ["),
+    ],
+)
+def test_invalid_utf8_and_malformed_toml_raise_config_error_with_path(
+    tmp_path: Path, rel_path: str, content: bytes
+) -> None:
+    cfg_path = tmp_path / rel_path
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    if cfg_path.parent != tmp_path:
+        (tmp_path / ".code-health.toml").write_text("[alpha-rule]\n", encoding="utf-8")
+    cfg_path.write_bytes(content)
+
+    for loader in (configured_names, lambda path: load_config(path, OPTIONS)):
+        with pytest.raises(ConfigError) as exc_info:
+            loader(tmp_path)
+        assert str(cfg_path) in str(exc_info.value)
+
+
+def test_rejects_keyed_and_non_string_patterns_and_invalid_options_type(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ConfigError, match="array"):
+        parse_config({"alpha-rule": {"includes": {"a": "b"}}}, OPTIONS)
+    with pytest.raises(ConfigError, match="array"):
+        parse_config({"common": {"excludes": {"a": "b"}}}, OPTIONS)
+    with pytest.raises(ConfigError, match="string"):
+        parse_config({"alpha-rule": {"includes": [1]}}, OPTIONS)
+
+    cfg = tmp_path / ".code-health.toml"
+    cfg.write_text('[alpha-rule.includes]\nkey = "src/**"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="array"):
+        load_config(tmp_path, OPTIONS)
+
+    cfg.write_text("[alpha-rule]\nlimit = 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="dataclass"):
+        load_config(tmp_path, {"alpha-rule": dict})
 
 
 def test_legacy_config_name_rejected(tmp_path: Path) -> None:

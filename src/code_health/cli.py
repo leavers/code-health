@@ -6,12 +6,20 @@ import os
 import re
 import signal
 import sys
+from collections.abc import Callable
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_health.core.config import Config, configured_names, load_config
+from code_health.core.config import (
+    Config,
+    RawConfigDocument,
+    collect_config_documents,
+    disabled_rule_names,
+    load_config_from_documents,
+    names_from_documents,
+)
 from code_health.core.context import ScanContext, load_scan_context
 from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
 from code_health.core.report import build_report, exit_code, render_human
@@ -201,18 +209,44 @@ def _reject_preflight_spawn(_tasks: tuple[Task[Any], ...]) -> None:
     raise ExecutionError("preflight cannot spawn tasks")
 
 
-def _select_active(
-    config: Config, selected: tuple[str, ...], explicit: bool
+def _select_names(
+    names: tuple[str, ...],
+    is_enabled: Callable[[str], bool],
+    explicit: bool,
 ) -> tuple[str, ...]:
     """Filter enabled rules or reject explicitly requested disabled rules."""
     active: list[str] = []
-    for name in selected:
-        section = config.sections[name]
-        if section.enabled:
+    for name in names:
+        if is_enabled(name):
             active.append(name)
         elif explicit:
             raise UsageError(f"rule {name} is disabled")
     return tuple(active)
+
+
+def _load_rules_and_config(
+    target: Path,
+    documents: list[RawConfigDocument],
+    names: tuple[str, ...],
+) -> tuple[dict[str, type[Task[Any]]], Config]:
+    """Import selected rules and build config from pre-collected documents."""
+    rule_classes = load_rules(target, names)
+    options_registry = {name: cls.options_type for name, cls in rule_classes.items()}
+    config = load_config_from_documents(documents, options_registry, selected=names)
+    return rule_classes, config
+
+
+def _prepare_root(name: str, rule_cls: type[Task[Any]], scan: ScanContext) -> Task[Any]:
+    """Instantiate one rule and run its preflight hook."""
+    try:
+        task = rule_cls()
+    except ConfigError, UsageError:
+        raise
+    except Exception as error:
+        raise ExecutionError(f"failed to instantiate rule {name}: {error}") from error
+    task_ctx = Context(scan, name, _reject_preflight_spawn)
+    task.preflight(task_ctx)
+    return task
 
 
 def _instantiate_and_preflight(
@@ -221,20 +255,7 @@ def _instantiate_and_preflight(
     scan: ScanContext,
 ) -> dict[str, Task[Any]]:
     """Instantiate selected root tasks and invoke each rule's preflight hook."""
-    roots: dict[str, Task[Any]] = {}
-    for name in active:
-        try:
-            task = rule_classes[name]()
-        except ConfigError, UsageError:
-            raise
-        except Exception as error:
-            raise ExecutionError(
-                f"failed to instantiate rule {name}: {error}"
-            ) from error
-        task_ctx = Context(scan, name, _reject_preflight_spawn)
-        task.preflight(task_ctx)
-        roots[name] = task
-    return roots
+    return {name: _prepare_root(name, rule_classes[name], scan) for name in active}
 
 
 def _order_results(
@@ -261,7 +282,8 @@ def run(options: Options) -> int:
     target = options.path or Path.cwd()
     if not target.is_dir():
         raise UsageError(f"{target} is not a directory")
-    configured = configured_names(target)
+    documents = collect_config_documents(target)
+    configured = names_from_documents(documents)
     manifests = discover(target)
     if options.command == "list":
         return _print_list(manifests, configured)
@@ -276,10 +298,15 @@ def run(options: Options) -> int:
             no_gitignore=options.no_gitignore,
         ),
     )
-    rule_classes = load_rules(target, configured)
-    options_registry = {name: cls.options_type for name, cls in rule_classes.items()}
-    config = load_config(target, options_registry)
-    active = _select_active(config, preflight.selected, bool(options.checks))
+    explicit = bool(options.checks)
+    disabled = disabled_rule_names(documents)
+    candidates = _select_names(
+        preflight.selected, lambda name: name not in disabled, explicit
+    )
+    rule_classes, config = _load_rules_and_config(target, documents, candidates)
+    active = _select_names(
+        candidates, lambda name: bool(config.sections[name].enabled), explicit
+    )
     extra_errors = [preflight.git_env.error] if preflight.git_env.error else []
     if not active:
         report = build_report(options.command, target, {}, extra_errors)
@@ -327,6 +354,11 @@ def main(argv: list[str] | None = None) -> int:
         return 4
     except KeyboardInterrupt:
         sys.stderr.write("code-health: interrupted\n")
+        return 4
+    except SystemExit as error:
+        sys.stderr.write(
+            f"code-health: rule exited unexpectedly (code={error.code!r})\n"
+        )
         return 4
     except OSError as error:
         sys.stderr.write(f"code-health: {error}\n")

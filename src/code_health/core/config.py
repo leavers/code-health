@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import UnionType
@@ -21,6 +21,15 @@ LOCAL_RULES_DIR_REL = ".code-health/rules"
 RESERVED_COMMANDS = frozenset({"check", "list", "common"})
 LEGACY_CUSTOM_KEYS = frozenset({"custom-checks", "custom_checks"})
 CHECK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+@dataclass(frozen=True, slots=True)
+class RawConfigDocument:
+    """One parsed and structurally validated .code-health.toml document."""
+
+    base: str
+    path: Path
+    data: dict[str, Any]
 
 
 @dataclass(slots=True)
@@ -239,7 +248,10 @@ def _disabled_section(name: str, cls: type[Any]) -> Any:
 
 
 def _normalize_document(
-    data: dict[str, Any], base: str, options: Mapping[str, type[Any]]
+    data: dict[str, Any],
+    base: str,
+    options: Mapping[str, type[Any]],
+    selected: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Validate top-level keys, normalize section contents, and run `prepare`."""
     if not isinstance(data, dict):
@@ -249,10 +261,12 @@ def _normalize_document(
         if not isinstance(key, str):
             raise ConfigError(f"invalid configuration section name {key!r}")
         _validate_top_level_key(key)
-        if key != "common" and key not in options:
-            raise ConfigError(f"unknown configuration key config.{key}")
         if not isinstance(value, dict):
             raise ConfigError(f"config.{key} must be a table")
+        if key != "common" and selected is not None and key not in selected:
+            continue
+        if key != "common" and key not in options:
+            raise ConfigError(f"unknown configuration key config.{key}")
         section = _normalize_keys(value)
         if key != "common":
             cls = options[key]
@@ -308,7 +322,7 @@ def _read_toml_file(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ConfigError(f"{path}: {error}") from error
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: configuration root must be a table")
@@ -345,6 +359,46 @@ def _collect_config_files(repo: Path) -> list[tuple[str, Path]]:
     return found
 
 
+def _validate_document_header(data: dict[str, Any], path: Path) -> None:
+    """Validate section names, table types, and explicit enabled flags."""
+    for key, value in data.items():
+        if not isinstance(key, str):
+            raise ConfigError(f"{path}: invalid configuration section name {key!r}")
+        _validate_top_level_key(key)
+        if not isinstance(value, dict):
+            raise ConfigError(f"{path}: config.{key} must be a table")
+        if key != "common" and "enabled" in value:
+            if not isinstance(value["enabled"], bool):
+                raise ConfigError(f"{path}: config.{key}.enabled must be a boolean")
+
+
+def collect_config_documents(directory: Path) -> list[RawConfigDocument]:
+    """Collect and structurally validate all .code-health.toml files once.
+
+    Rejects legacy ``code-health.toml``, invalid section names, non-table
+    sections, and non-boolean ``enabled`` fields without importing rule code.
+    """
+    root = directory.resolve()
+    documents: list[RawConfigDocument] = []
+    for rel_dir, path in _collect_config_files(root):
+        data = _read_toml_file(path)
+        _validate_document_header(data, path)
+        documents.append(RawConfigDocument(base=rel_dir, path=path, data=data))
+    return documents
+
+
+def names_from_documents(documents: Sequence[RawConfigDocument]) -> tuple[str, ...]:
+    """Return declared hyphenated rule ids in breadth-first declaration order."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for doc in sorted(documents, key=lambda item: (item.base.count("/"), item.base)):
+        for key in doc.data:
+            if key != "common" and key not in seen:
+                seen.add(key)
+                ordered.append(key)
+    return tuple(ordered)
+
+
 def configured_names(directory: Path) -> tuple[str, ...]:
     """Return all declared hyphenated rule ids across root and nested configs.
 
@@ -352,21 +406,45 @@ def configured_names(directory: Path) -> tuple[str, ...]:
     any rule modules. Rejects legacy ``code-health.toml`` and invalid section
     names, and ignores ``.git`` and ``.code-health/rules``.
     """
-    root = directory.resolve()
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for _rel_dir, path in _collect_config_files(root):
-        data = _read_toml_file(path)
-        for key, value in data.items():
-            if not isinstance(key, str):
-                raise ConfigError(f"{path}: invalid configuration section name {key!r}")
-            _validate_top_level_key(key)
-            if not isinstance(value, dict):
-                raise ConfigError(f"{path}: config.{key} must be a table")
-            if key != "common" and key not in seen:
-                seen.add(key)
-                ordered.append(key)
-    return tuple(ordered)
+    return names_from_documents(collect_config_documents(directory))
+
+
+def _ancestor_prefixes(base: str) -> list[str]:
+    """Return root-to-base ancestor relative directory paths."""
+    if not base:
+        return [""]
+    parts = base.split("/")
+    return ["", *("/".join(parts[:i]) for i in range(1, len(parts) + 1))]
+
+
+def _effective_enabled(
+    name: str,
+    prefixes: list[str],
+    by_base: Mapping[str, Mapping[str, Any]],
+) -> bool | None:
+    """Resolve a rule's explicit enabled flag along root-to-base ancestors."""
+    enabled: bool | None = None
+    for prefix in prefixes:
+        section = by_base.get(prefix, {}).get(name)
+        if isinstance(section, dict) and "enabled" in section:
+            enabled = section["enabled"]
+    return enabled
+
+
+def disabled_rule_names(documents: Sequence[RawConfigDocument]) -> frozenset[str]:
+    """Return rule ids resolved to ``enabled = false`` in every declaring layer."""
+    by_base = {doc.base: doc.data for doc in documents}
+    seen_declared: set[str] = set()
+    potentially_enabled: set[str] = set()
+    for base in sorted(by_base, key=lambda b: (b.count("/"), b)):
+        prefixes = _ancestor_prefixes(base)
+        for name, section in by_base[base].items():
+            if name == "common" or not isinstance(section, dict):
+                continue
+            seen_declared.add(name)
+            if _effective_enabled(name, prefixes, by_base) is not False:
+                potentially_enabled.add(name)
+    return frozenset(seen_declared - potentially_enabled)
 
 
 def _merge_layer(
@@ -427,15 +505,7 @@ def _chain_raw_for(
     root_common = raw_by_base.get("", {}).get("common")
     if root_common is None or "excludes" not in root_common:
         chain["common"] = _default_common_dict()
-    prefixes = (
-        [""]
-        if not base
-        else [
-            "",
-            *("/".join(base.split("/")[:i]) for i in range(1, base.count("/") + 2)),
-        ]
-    )
-    for prefix in prefixes:
+    for prefix in _ancestor_prefixes(base):
         if prefix in raw_by_base:
             chain = _merge_layer(chain, raw_by_base[prefix], options)
     return chain
@@ -480,23 +550,23 @@ def _resolve_top_enabled(config: Config, layers: list[tuple[str, Config]]) -> No
             config.sections[name] = replace(section, enabled=any_enabled)
 
 
-def load_config(
-    directory: Path, options: Mapping[str, type[Any]] | None = None
+def load_config_from_documents(
+    documents: Sequence[RawConfigDocument],
+    options: Mapping[str, type[Any]] | None = None,
+    *,
+    selected: Collection[str] | None = None,
 ) -> Config:
-    """Load root and nested .code-health.toml files into a layered Config.
+    """Build a layered Config from pre-collected raw documents.
 
-    ``options`` maps hyphenated rule ids to their settings dataclass types.
-    Only explicitly declared sections are populated in ``Config.sections``.
-    Nested-only rules receive disabled placeholders in ancestor layers outside
-    their subtree.
+    When ``selected`` is ``None``, every declared rule section must appear in
+    ``options`` (strict validation). When ``selected`` is supplied, only
+    ``[common]`` and rule sections in ``selected`` are normalized and validated.
     """
     registry = options if options is not None else {}
-    root = directory.resolve()
-    files = _collect_config_files(root)
     raw_by_base: dict[str, dict[str, Any]] = {}
-    for rel_dir, path in files:
-        raw_by_base[rel_dir] = _normalize_document(
-            _read_toml_file(path), rel_dir, registry
+    for doc in documents:
+        raw_by_base[doc.base] = _normalize_document(
+            doc.data, doc.base, registry, selected
         )
 
     order = _declared_order(raw_by_base)
@@ -519,3 +589,16 @@ def load_config(
     config.layers = layers
     config.layer_rules = dict(layers[0][1].layer_rules)
     return config
+
+
+def load_config(
+    directory: Path, options: Mapping[str, type[Any]] | None = None
+) -> Config:
+    """Load root and nested .code-health.toml files into a layered Config.
+
+    ``options`` maps hyphenated rule ids to their settings dataclass types.
+    Only explicitly declared sections are populated in ``Config.sections``.
+    Nested-only rules receive disabled placeholders in ancestor layers outside
+    their subtree.
+    """
+    return load_config_from_documents(collect_config_documents(directory), options)

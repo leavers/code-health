@@ -57,6 +57,16 @@ class _LayerRules:
     exc: PathSpec | None
 
 
+@dataclass(frozen=True, slots=True)
+class _ChainRules:
+    """Pre-compiled selection rules for one ancestor config-layer chain."""
+
+    check_chain: list[_LayerRules]
+    check_has_inc: bool
+    common_chain: list[_LayerRules]
+    common_has_inc: bool
+
+
 def _spec(patterns: list[str]) -> PathSpec | None:
     """Compile a non-empty pattern list into a PathSpec."""
     return PathSpec.from_lines("gitignore", patterns) if patterns else None
@@ -115,6 +125,37 @@ def _match_chain(rel: str, specs: list[tuple[str, PathSpec | None]]) -> bool:
         elif hit is False:
             matched = False
     return matched
+
+
+def _chain_enabled(
+    chain_layers: list[tuple[str, Config]],
+    check_name: str,
+    rule_configured: bool,
+) -> bool:
+    """Return whether ``check_name`` is enabled by the deepest layer in chain."""
+    if check_name == "common":
+        return True
+    if not chain_layers:
+        return not rule_configured
+    section = chain_layers[-1][1].sections.get(check_name)
+    if section is None:
+        return not rule_configured
+    return bool(getattr(section, "enabled", True))
+
+
+def _build_chain_rules(
+    chain_layers: list[tuple[str, Config]],
+    layered: bool,
+    check_name: str,
+) -> _ChainRules:
+    """Compile selection rules and positive-include flags for one chain."""
+    check_chain, common_chain = _chain_rules(chain_layers, layered, check_name)
+    return _ChainRules(
+        check_chain=check_chain,
+        check_has_inc=_has_non_negated_pattern(check_chain),
+        common_chain=common_chain,
+        common_has_inc=_has_non_negated_pattern(common_chain),
+    )
 
 
 def _has_non_negated_pattern(layers: list[_LayerRules]) -> bool:
@@ -183,24 +224,22 @@ class ScanContext:
 
         layered = bool(self.config.layers)
         by_base = dict(self._layers)
+        rule_configured = check_name != "common" and any(
+            check_name in cfg.sections for _base, cfg in self._layers
+        )
         selected: list[str] = []
-        rules_cache: dict[tuple[str, ...], tuple[Any, ...]] = {}
+        rules_cache: dict[tuple[str, ...], _ChainRules | None] = {}
         for entry in self._entries:
             chain_bases = tuple(self._ancestor_bases(entry.rel))
-            rules = rules_cache.get(chain_bases)
-            if rules is None:
+            if chain_bases not in rules_cache:
                 chain_layers = [(b, by_base[b]) for b in chain_bases]
-                check_chain, common_chain = _chain_rules(
-                    chain_layers, layered, check_name
+                rules_cache[chain_bases] = (
+                    _build_chain_rules(chain_layers, layered, check_name)
+                    if _chain_enabled(chain_layers, check_name, rule_configured)
+                    else None
                 )
-                rules = (
-                    check_chain,
-                    _has_non_negated_pattern(check_chain),
-                    common_chain,
-                    _has_non_negated_pattern(common_chain),
-                )
-                rules_cache[chain_bases] = rules
-            if not self._is_selected(entry, rules):
+            rules = rules_cache[chain_bases]
+            if rules is None or not self._is_selected(entry, rules):
                 continue
             if entry.is_broken:
                 raise ExecutionError(f"broken symlink selected: {entry.rel}")
@@ -210,19 +249,20 @@ class ScanContext:
         self._cache[check_name] = ordered
         return list(ordered)
 
-    def _is_selected(self, entry: ScannedEntry, rules: tuple[Any, ...]) -> bool:
+    def _is_selected(self, entry: ScannedEntry, rules: _ChainRules) -> bool:
         """Evaluate six-tier precedence composed across config layers."""
-        check_chain, check_has_inc, common_chain, common_has_inc = rules
         rel = entry.rel
-        if _match_chain(rel, [(layer.base, layer.exc) for layer in check_chain]):
+        if _match_chain(rel, [(layer.base, layer.exc) for layer in rules.check_chain]):
             return False
-        if check_has_inc:
-            return _match_chain(rel, [(layer.base, layer.inc) for layer in check_chain])
-        if _match_chain(rel, [(layer.base, layer.exc) for layer in common_chain]):
-            return False
-        if common_has_inc:
+        if rules.check_has_inc:
             return _match_chain(
-                rel, [(layer.base, layer.inc) for layer in common_chain]
+                rel, [(layer.base, layer.inc) for layer in rules.check_chain]
+            )
+        if _match_chain(rel, [(layer.base, layer.exc) for layer in rules.common_chain]):
+            return False
+        if rules.common_has_inc:
+            return _match_chain(
+                rel, [(layer.base, layer.inc) for layer in rules.common_chain]
             )
         name = PurePosixPath(rel).name
         return (

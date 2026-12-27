@@ -78,7 +78,7 @@ def _read_manifest_toml(manifest_path: Path) -> dict[str, object]:
     try:
         raw = manifest_path.read_text(encoding="utf-8")
         data = tomllib.loads(raw)
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ConfigError(f"invalid rule manifest {manifest_path}: {error}") from error
     return data
 

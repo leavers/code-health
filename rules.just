@@ -4,7 +4,7 @@ set dotenv-load
 set dotenv-filename := ".agents/local/.env"
 
 sdk_root := justfile_directory()
-rules_dir := env("CODE_HEALTH_RULES_DIR", ".code-health/rules")
+rules_dir := ".code-health/rules"
 
 # List all rules module commands.
 [default]

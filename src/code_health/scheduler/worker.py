@@ -77,6 +77,30 @@ def validate_result(rule_name: str, value: object) -> Result:
     return value
 
 
+def _failed_outcome(message: str, spawned_count: int) -> TaskOutcome:
+    """Build an incomplete failure outcome carrying a single error message."""
+    return TaskOutcome(
+        result=Result(errors=[message], incomplete=True),
+        spawned_count=spawned_count,
+        failed=True,
+    )
+
+
+def _format_error(error: BaseException) -> str:
+    """Format an exception or non-standard abort without losing exit code."""
+    if isinstance(error, SystemExit):
+        return f"exited unexpectedly (code={error.code!r})"
+    if isinstance(error, Exception):
+        return str(error)
+    return f"aborted with {type(error).__name__}: {error}"
+
+
+def _normalize_fatal(error: UsageError | ConfigError) -> UsageError | ConfigError:
+    """Rebuild a fatal error as its public base class for safe IPC transport."""
+    base = UsageError if isinstance(error, UsageError) else ConfigError
+    return base(str(error))
+
+
 def execute_callable(
     rule_name: str,
     action: Callable[[], object],
@@ -87,27 +111,22 @@ def execute_callable(
         raw = action()
         result = validate_result(rule_name, raw)
         return TaskOutcome(result=result, spawned_count=spawned_count(), failed=False)
+    except KeyboardInterrupt:
+        raise
     except (UsageError, ConfigError) as error:
         return TaskOutcome(
             result=None,
             spawned_count=spawned_count(),
             failed=True,
-            fatal=error,
+            fatal=_normalize_fatal(error),
         )
     except (GitError, ExecutionError) as error:
-        return TaskOutcome(
-            result=Result(errors=[str(error)], incomplete=True),
-            spawned_count=spawned_count(),
-            failed=True,
-        )
-    except Exception as error:
-        return TaskOutcome(
-            result=Result(
-                errors=[f"rule {rule_name} failed: {error}"],
-                incomplete=True,
-            ),
-            spawned_count=spawned_count(),
-            failed=True,
+        return _failed_outcome(str(error), spawned_count())
+    except BaseException as error:
+        prefix = "failed: " if isinstance(error, Exception) else ""
+        return _failed_outcome(
+            f"rule {rule_name} {prefix}{_format_error(error)}",
+            spawned_count(),
         )
 
 
@@ -115,15 +134,11 @@ def _finalize_outcome(rule_name: str, outcome: TaskOutcome) -> TaskOutcome:
     """Verify ``outcome`` is picklable before flexexecutor sends it back."""
     try:
         pickle.dumps(outcome)
-    except Exception as error:
-        return TaskOutcome(
-            result=Result(
-                errors=[f"failed to serialize result for {rule_name}: {error}"],
-                incomplete=True,
-            ),
-            spawned_count=outcome.spawned_count,
-            failed=True,
-        )
+    except KeyboardInterrupt:
+        raise
+    except BaseException as error:
+        message = f"failed to serialize result for {rule_name}: {_format_error(error)}"
+        return _failed_outcome(message, outcome.spawned_count)
     return outcome
 
 

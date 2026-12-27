@@ -292,6 +292,23 @@ class RaiseConfigErrorTask(Task[Any]):
 
 
 @dataclass(slots=True)
+class RaiseUnpicklableConfigErrorTask(Task[Any]):
+    """Raises a local ConfigError subclass carrying an unpicklable attribute."""
+
+    message: str = "unpicklable config fatal"
+
+    def run(self, ctx: Context[Any]) -> Result:
+        del ctx
+
+        class LocalConfigError(ConfigError):
+            def __init__(self, msg: str) -> None:
+                super().__init__(msg)
+                self.lock = threading.Lock()
+
+        raise LocalConfigError(self.message)
+
+
+@dataclass(slots=True)
 class NonResultTask(Task[Any]):
     """Returns a non-Result value to verify output validation."""
 
@@ -314,11 +331,57 @@ class HardExitTask(Task[Any]):
     """Kills its own worker process abruptly."""
 
     delay: float = 0.05
+    code: int = 9
 
     def run(self, ctx: Context[Any]) -> Result:
         del ctx
         time.sleep(self.delay)
-        os._exit(9)
+        os._exit(self.code)
+
+
+@dataclass(slots=True)
+class SystemExitTask(Task[Any]):
+    """Raises SystemExit inside a task run to verify controlled handling."""
+
+    code: int | str | None = 0
+
+    def run(self, ctx: Context[Any]) -> Result:
+        del ctx
+        raise SystemExit(self.code)
+
+
+@dataclass(slots=True)
+class RaiseKeyboardInterruptTask(Task[Any]):
+    """Raises KeyboardInterrupt to verify interrupts are never swallowed."""
+
+    def run(self, ctx: Context[Any]) -> Result:
+        del ctx
+        raise KeyboardInterrupt
+
+
+@dataclass(slots=True)
+class RaiseGeneratorExitTask(Task[Any]):
+    """Raises GeneratorExit to verify non-Standard BaseException handling."""
+
+    def run(self, ctx: Context[Any]) -> Result:
+        del ctx
+        raise GeneratorExit
+
+
+class SystemExitOnPickle:
+    """Payload whose __getstate__ raises SystemExit during result pickling."""
+
+    def __getstate__(self) -> dict[str, int]:
+        raise SystemExit(0)
+
+
+@dataclass(slots=True)
+class SystemExitPickleResultTask(Task[Any]):
+    """Returns a Result payload that raises SystemExit when serialized."""
+
+    def run(self, ctx: Context[Any]) -> Result:
+        del ctx
+        return Result(data=SystemExitOnPickle())
 
 
 @dataclass(slots=True)
