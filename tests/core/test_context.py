@@ -434,8 +434,9 @@ def test_root_common_without_excludes_keeps_defaults_and_empty_list_disables(
     ]
 
 
+@pytest.mark.parametrize("pattern", ["/[ab]/main.py", "a/main.py", "a/**/*.py"])
 def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, pattern: str
 ) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -447,14 +448,15 @@ def test_nested_wildcard_include_does_not_traverse_unrelated_external_symlink(
     (repo / "sub" / "a" / "main.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "sub" / "external").symlink_to(outside, target_is_directory=True)
     (repo / "sub" / ".code-health.toml").write_text(
-        '[dependency-direction]\nincludes = ["/[ab]/main.py"]\n',
+        f'[dependency-direction]\nincludes = ["{pattern}"]\n',
         encoding="utf-8",
     )
 
     real_scandir = os.scandir
 
     def guarded_scandir(path: os.PathLike[str] | str = "."):
-        if Path(path) == outside / "unreadable":
+        # Compare logical path (without resolving symlinks) as recursion uses it.
+        if Path(path) == repo / "sub" / "external":
             raise PermissionError(13, "Permission denied", os.fspath(path))
         return real_scandir(path)
 

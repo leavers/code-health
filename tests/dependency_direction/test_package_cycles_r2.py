@@ -377,6 +377,7 @@ def test_r4_root_level_regular_package_non_pkg_subdir_does_not_shadow(
     # a/ns/main.py belongs to package `a` and must import top-level `b`, not a/ns/b.
     pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
     assert len(pkg) == 1 and "a <-> b" in pkg[0].message
+    assert "b/mod.py" in pkg[0].message
 
 
 def test_r4_zig_test_prefixed_identifier_keeps_production_imports(
@@ -389,12 +390,10 @@ def test_r4_zig_test_prefixed_identifier_keeps_production_imports(
                 "[dependency-direction.zig]\npackage-cycles = true\n"
             ),
             "src/a/main.zig": (
-                'const value = @import("../b/value.zig").value;\n'
                 "const test_config = struct { v: usize };\n"
                 'pub const cfg = test_config{ .v = @import("../b/extra.zig").v };\n'
             ),
-            "src/b/value.zig": ('const back = @import("../a/main.zig").value;\n'),
-            "src/b/extra.zig": "pub const v: usize = 2;\n",
+            "src/b/extra.zig": 'const back = @import("../a/main.zig").cfg;\n',
         },
     )
     for enabled in ("false", "true"):
@@ -409,7 +408,16 @@ def test_r4_zig_test_prefixed_identifier_keeps_production_imports(
 
 def test_r4_outside_symlink_init_and_build_zig_ignored(tmp_path: Path) -> None:
     outside = tmp_path.parent / f"{tmp_path.name}-outside"
-    _write_files(outside, {"__init__.py": "", "build.zig": ""})
+    _write_files(
+        outside,
+        {
+            "__init__.py": "",
+            "build.zig": (
+                'const m = b.addModule("evil", .{'
+                ' .root_source_file = b.path("src/evil.zig"), });\n'
+            ),
+        },
+    )
     from code_health.checks.dependency_direction.python import _python_init_dirs
     from code_health.checks.dependency_direction.zig import (
         _parse_build_zig_modules,
@@ -420,6 +428,7 @@ def test_r4_outside_symlink_init_and_build_zig_ignored(tmp_path: Path) -> None:
     (tmp_path / "pkg" / "sub").mkdir()
     (tmp_path / "pkg" / "sub" / "mod.py").write_text("", encoding="utf-8")
     assert _python_init_dirs(tmp_path) == set()
+    assert _python_init_dirs(tmp_path, ["pkg/sub/mod.py"]) == set()
     (tmp_path / "build.zig").symlink_to(outside / "build.zig")
     assert _parse_build_zig_modules(tmp_path) == {}
 
@@ -486,14 +495,7 @@ def test_r5_package_and_same_name_module_priority(tmp_path: Path) -> None:
     # `from . import sibling` inside package `a` must resolve `a/__init__.py`,
     # not the sibling top-level file `a.py`, so no `.` <-> `a` cycle appears.
     pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
-    assert (
-        all(
-            pkg_dir not in b.message.split(" (")[0].split("<->")
-            for b in pkg
-            for pkg_dir in ['"."']
-        )
-        or pkg == []
-    )
+    assert pkg == []
 
 
 def test_r5_zig_add_module_long_comment_and_tsconfig_fifo_guard(

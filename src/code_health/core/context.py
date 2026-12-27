@@ -297,7 +297,13 @@ def _include_roots(config: Config) -> tuple[str, ...]:
             prefix = cleaned[:cut].rstrip("/")
             # Keep empty-prefix patterns anchored only to `base` itself (not
             # `base` as a directory prefix of arbitrary special children).
-            roots.append(f"{base}/" if base and not prefix else base or prefix)
+            roots.append(
+                f"{base}/{prefix}"
+                if base and prefix
+                else f"{base}/"
+                if base
+                else prefix
+            )
     return tuple(sorted(set(roots)))
 
 
