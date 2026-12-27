@@ -74,34 +74,25 @@ def _candidate_prefixes(
 def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     """Return import search roots for an absolute import from ``directory``.
 
-    Regular-package files search the directory containing the top-level regular
-    package (climbing continuous ``__init__.py`` ancestors). Non-package files
-    search ancestor directories that are not themselves regular packages (so
-    `src` is a search root for `src/main.py` and `src/pkg/ns/main.py`, whereas
-    `src/pkg` is not when `src/pkg/__init__.py` exists). Repository root is last.
+    If ``directory`` sits inside any regular package (including across one or
+    more namespace-package gaps without ``__init__.py``), search only the
+    directory containing the outermost regular package and the repository root;
+    intermediate directories under a regular package are never import roots.
+    Otherwise, search the outermost non-package directory and the repository
+    root.
     """
-    current = directory
-    while current and current in py_init_dirs:
-        current = current.rsplit("/", 1)[0] if "/" in current else ""
-    if directory not in py_init_dirs:
-        # Non-package directory: if inside regular package(s), search only
-        # directories above the top regular package chain plus repo root
-        # (`a/ns` -> [""], `src/pkg/ns` -> ["src", ""]); otherwise search
-        # outermost non-package directory plus repo root.
-        chain: list[str] = []
-        parent = directory
-        while parent:
-            chain.append(parent)
-            parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
-        chain.reverse()  # outermost ancestor first
-        pos = next((i for i, d in enumerate(chain) if d in py_init_dirs), len(chain))
-        above = chain[:pos] if pos < len(chain) else chain[:1]
-        roots = [above[0]] if above else []
-        return [*roots, ""]
-    # Regular package files search the parent of the top-level package chain,
-    # then fall back to the repository root (handles both src-layout
-    # `import b.b` and root-anchored `import src.b.b`).
-    return [*([current] if current else []), ""]
+    if "" in py_init_dirs:
+        return [""]
+    chain: list[str] = []
+    parent = directory
+    while parent:
+        chain.append(parent)
+        parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+    chain.reverse()  # outermost ancestor first
+    pos = next((i for i, d in enumerate(chain) if d in py_init_dirs), None)
+    if pos is not None:
+        return [chain[pos - 1], ""] if pos > 0 else [""]
+    return [chain[0], ""] if chain else [""]
 
 
 def _best_module(prefix: str, known: set[str]) -> str | None:

@@ -350,10 +350,14 @@ def test_r3_package_blocker_sort_order_survives_report(tmp_path: Path) -> None:
         tool="code-health",
         command="check",
         repo=str(tmp_path),
-        status="fail",
+        status="failed",
         checks={"dependency-direction": result},
     )
-    messages = [b["message"] for b in rep.to_dict()["blockers"]["dependency-direction"]]
+    blockers = rep.to_dict()["blockers"]
+    assert isinstance(blockers, dict)
+    dep_blockers = blockers["dependency-direction"]
+    assert isinstance(dep_blockers, list)
+    messages = [b["message"] for b in dep_blockers]
     assert messages.index(next(m for m in messages if "a <-> b" in m)) < messages.index(
         next(m for m in messages if "d <-> e <-> f" in m)
     )
@@ -519,3 +523,110 @@ def test_r5_zig_add_module_long_comment_and_tsconfig_fifo_guard(
     fifo = tmp_path / "tsconfig.json"
     __import__("os").mkfifo(fifo)
     assert _load_tsconfig_paths(tmp_path, "tsconfig.json").entries == ()
+
+
+def test_r6_regular_package_above_namespace_gap_detects_cycles(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": TOML_PY_ON,
+            "src/outer/__init__.py": "",
+            "src/outer/ns/pkg/__init__.py": "",
+            "src/outer/ns/pkg/a.py": "from outer.ns.pkg.sub_a.mod import X\n",
+            "src/outer/ns/pkg/b.py": "from outer.ns.pkg.sub_b.leaf import Y\n",
+            "src/outer/ns/pkg/types.py": "X = 1\nY = 2\n",
+            "src/outer/ns/pkg/sub_a/__init__.py": "",
+            "src/outer/ns/pkg/sub_a/mod.py": (
+                "from outer.ns.pkg.types import X\n"
+                "from outer.ns.pkg.sub_b.leaf import Y\n"
+            ),
+            "src/outer/ns/pkg/sub_b/__init__.py": "",
+            "src/outer/ns/pkg/sub_b/leaf.py": "from outer.ns.pkg.types import Y\n",
+            "src/outer/ns/pkg/sub_b/entry.py": "from outer.ns.pkg.sub_a.mod import X\n",
+        },
+    )
+    pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    cycle_sets = {b.message.split(" (")[0] for b in pkg}
+    assert cycle_sets == {
+        "package cycle: src/outer/ns/pkg <-> src/outer/ns/pkg/sub_a",
+        "package cycle: src/outer/ns/pkg <-> src/outer/ns/pkg/sub_b",
+        "package cycle: src/outer/ns/pkg/sub_a <-> src/outer/ns/pkg/sub_b",
+        (
+            "package cycle: src/outer/ns/pkg <-> src/outer/ns/pkg/sub_a"
+            " <-> src/outer/ns/pkg/sub_b"
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("prefix", "shadow_dir"),
+    [
+        ("src/", "src/outer/ns1/shadow"),
+        ("src/", "src/outer/ns1/mid/ns2/shadow"),
+        ("", "outer/ns1/shadow"),
+        ("", "outer/ns1/mid/ns2/shadow"),
+    ],
+)
+def test_r6_nested_namespace_gaps_resolve_and_do_not_shadow(
+    tmp_path: Path, prefix: str, shadow_dir: str
+) -> None:
+    base = f"{prefix}outer/ns1/mid/ns2"
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": TOML_PY_ON,
+            f"{prefix}outer/__init__.py": "",
+            f"{prefix}outer/ns1/mid/__init__.py": "",
+            f"{base}/leaf_a/__init__.py": "",
+            f"{base}/leaf_a/mod.py": (
+                "from outer.ns1.mid.ns2.leaf_b.mod import V\nimport shadow.mod\n"
+            ),
+            f"{base}/leaf_a/internal/helper.py": (
+                "from outer.ns1.mid.ns2.leaf_a.mod import W\n"
+            ),
+            f"{base}/leaf_b/__init__.py": "",
+            f"{base}/leaf_b/mod.py": (
+                "V = 1\nfrom outer.ns1.mid.ns2.leaf_a.mod import W\n"
+            ),
+            f"{shadow_dir}/__init__.py": "",
+            f"{shadow_dir}/mod.py": "SHADOW = True\n",
+            f"{prefix}shadow/__init__.py": "",
+            f"{prefix}shadow/mod.py": "REAL = True\n",
+            f"{prefix}shadow/back.py": "from outer.ns1.mid.ns2.leaf_a import mod\n",
+        },
+    )
+    pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    cycle_sets = {b.message.split(" (")[0] for b in pkg}
+    assert cycle_sets == {
+        f"package cycle: {base}/leaf_a <-> {base}/leaf_b",
+        f"package cycle: {base}/leaf_a <-> {prefix}shadow",
+    }
+    shadow_blocker = next(b for b in pkg if f"{prefix}shadow" in b.message)
+    assert f"{base}/leaf_a/mod.py -> {prefix}shadow/mod.py" in shadow_blocker.message
+
+
+def test_r6_repo_root_init_above_namespace_gap_does_not_shadow(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            ".code-health.toml": TOML_PY_ON,
+            "__init__.py": "",
+            "ns/leaf_a/__init__.py": "",
+            "ns/leaf_a/mod.py": "from ns.leaf_b.mod import V\nimport shadow.mod\n",
+            "ns/leaf_b/__init__.py": "",
+            "ns/leaf_b/mod.py": "V = 1\nfrom ns.leaf_a.mod import W\n",
+            "ns/shadow/__init__.py": "",
+            "ns/shadow/mod.py": "SHADOW = True\n",
+            "shadow/__init__.py": "",
+            "shadow/mod.py": "REAL = True\n",
+            "shadow/back.py": "from ns.leaf_a import mod\n",
+        },
+    )
+    pkg = _invoke_pkg_blockers(tmp_path, "python-package-cycle")
+    cycle_sets = {b.message.split(" (")[0] for b in pkg}
+    assert cycle_sets == {
+        "package cycle: ns/leaf_a <-> ns/leaf_b",
+        "package cycle: ns/leaf_a <-> shadow",
+    }
+    shadow_blocker = next(b for b in pkg if "shadow" in b.message)
+    assert "ns/leaf_a/mod.py -> shadow/mod.py" in shadow_blocker.message
