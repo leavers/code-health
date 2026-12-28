@@ -9,7 +9,6 @@ from typing import Any
 
 from tree_sitter_language_pack import get_parser
 
-from code_health_rules.gtk_rules.blueprint.mirror import mirror_findings
 from code_health_rules.gtk_rules.types import (
     Finding,
     ZigActionReg,
@@ -21,6 +20,7 @@ from code_health_rules.gtk_rules.types import (
     ZigPubFn,
 )
 from code_health_rules.gtk_rules.zig.init_only import init_only_findings
+from code_health_rules.gtk_rules.zig.mirror import mirror_findings
 from code_health_rules.gtk_rules.zig.zig_nodes import (
     _child_by_type,
     _children_by_type,

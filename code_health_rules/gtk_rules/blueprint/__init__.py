@@ -1,3 +1,3 @@
-"""Blueprint compilation, GIR lookup, accessibility, and mirror rules."""
+"""Blueprint compilation, GIR lookup, and accessibility."""
 
 __all__: list[str] = []

@@ -1,4 +1,4 @@
-"""Shared graph utilities, cycle limits, and formatting for package cycles."""
+"""Build sibling dependency graphs and enumerate their simple cycles."""
 
 from __future__ import annotations
 
@@ -6,41 +6,58 @@ import posixpath
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
-from code_health.rules import Blocker, ExecutionError
+from code_health.rules import ExecutionError
 
 MAX_CYCLE_SETS = 50_000
 
 
-@dataclass(slots=True)
-class PackageCycleLimits:
-    """Per-language package cross-reference settings."""
-
-    allow_cycles: list[list[str]] = field(default_factory=list)
-    ignore_cycles: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
-class PythonPackageCycleLimits(PackageCycleLimits):
-    """Python package cycle settings."""
-
-    import_roots: list[str] = field(default_factory=list)
+def rel_join(directory: str, relative: str) -> str | None:
+    """Join a repo-relative directory and suffix without escaping root."""
+    joined = posixpath.normpath(
+        posixpath.join(directory, relative.replace("\\", "/"))
+        if directory
+        else relative.replace("\\", "/")
+    )
+    if joined == ".." or joined.startswith(("../", "/")):
+        return None
+    return "" if joined == "." else joined
 
 
-@dataclass(slots=True)
-class ZigPackageCycleLimits(PackageCycleLimits):
-    """Zig package cycle settings."""
+class FileEdge(NamedTuple):
+    """A resolved import at a one-based source line."""
 
-    include_zig_tests: bool = False
+    source: str
+    target: str
+    line: int
 
 
 @dataclass(slots=True)
-class TypeScriptPackageCycleLimits(PackageCycleLimits):
-    """TypeScript package cycle settings."""
+class Graph:
+    """One directory's sibling dependencies and a real import for each pair."""
 
-    tsconfig: str = "tsconfig.json"
+    adj: dict[str, set[str]] = field(default_factory=dict)
+    examples: dict[tuple[str, str], FileEdge] = field(default_factory=dict)
+
+
+def build_graphs(edges: Iterable[FileEdge]) -> dict[str, Graph]:
+    """Only the first differing path components are distinct siblings."""
+    graphs: dict[str, Graph] = {}
+    for edge in edges:
+        source, target = edge.source.split("/"), edge.target.split("/")
+        for depth, (left, right) in enumerate(zip(source, target)):
+            if left == right:
+                continue
+            scope = "/".join(source[:depth])
+            if scope not in graphs:
+                graphs[scope] = Graph()
+            graph = graphs[scope]
+            src, dst = "/".join(source[: depth + 1]), "/".join(target[: depth + 1])
+            graph.adj.setdefault(src, set()).add(dst)
+            graph.examples[src, dst] = min(edge, graph.examples.get((src, dst), edge))
+            break
+    return graphs
 
 
 @dataclass(slots=True)
@@ -194,8 +211,8 @@ class _CycleSearch:
             return
         if len(self.result) >= self.limit:
             raise ExecutionError(
-                f"too many package cycle combinations (>{self.limit}); "
-                "narrow the package scope or configure excludes"
+                f"too many dependency cycle combinations (>{self.limit}); "
+                "narrow the scope or configure excludes"
             )
         self.result[key] = [comp[idx] for idx in path] + [comp[start]]
 
@@ -203,9 +220,7 @@ class _CycleSearch:
         """Increment search step counter by ``count`` and reject runaway traversals."""
         self.steps += count
         if self.steps > self.max_steps:
-            raise ExecutionError(
-                "package dependency cycle search exceeded complexity limit"
-            )
+            raise ExecutionError("dependency cycle search exceeded complexity limit")
 
     def _start_nodes_budgeted(
         self, start: int, sub_adj: list[list[int]], rev_adj: list[list[int]]
@@ -321,183 +336,3 @@ def simple_cycle_sets(
     for component in strong_components(adj):
         search.run_component(component, adj)
     return search.result
-
-
-def package_dir(rel: str, *, is_python: bool, py_init_dirs: set[str]) -> str:
-    """Map a repository-relative POSIX path to its owning package directory.
-
-    For Python files, walks up from the file's directory to the nearest ancestor
-    present in ``py_init_dirs`` (using ``""`` for repository root); if none
-    matches, falls back to the file's direct directory. Root packages return
-    ``"."``.
-    """
-    direct = posixpath.dirname(rel)
-    if not is_python:
-        return direct or "."
-    current = direct
-    while True:
-        if current in py_init_dirs:
-            return current or "."
-        if not current:
-            return direct or "."
-        current = posixpath.dirname(current)
-
-
-def rel_join(directory: str, relative: str) -> str | None:
-    """Join a repo-relative directory and suffix without escaping root."""
-    joined = posixpath.normpath(
-        posixpath.join(directory, relative.replace("\\", "/"))
-        if directory
-        else relative.replace("\\", "/")
-    )
-    if joined == ".." or joined.startswith(("../", "/")):
-        return None
-    return "" if joined == "." else joined
-
-
-class FileEdge(NamedTuple):
-    """A resolved import, optionally located at a one-based source line."""
-
-    source: str
-    target: str
-    line: int | None = None
-
-
-type FilePair = tuple[str, str] | FileEdge
-
-
-def witness_pairs(
-    witnesses: dict[frozenset[str], list[str]],
-    pair_examples: dict[tuple[str, str], Any],
-) -> dict[frozenset[str], list[FilePair]]:
-    """Select one representative file edge per step along each witness cycle."""
-    result: dict[frozenset[str], list[FilePair]] = {}
-    for cycle_set, witness in witnesses.items():
-        pairs: list[FilePair] = []
-        for src_pkg, dst_pkg in zip(witness, witness[1:]):
-            entry = pair_examples.get((src_pkg, dst_pkg))
-            if isinstance(entry, tuple):
-                pairs.append(entry)
-            elif entry:
-                pairs.append(entry[0])
-        result[cycle_set] = pairs
-    return result
-
-
-@dataclass(slots=True, frozen=True)
-class CycleEvidence:
-    """Witness chains and representative files for formatting cycle blockers.
-
-    Attributes:
-        witnesses: Node set to closed witness path ``[start, ..., start]``.
-        pkg_files: Package name to sorted repo-relative file paths in that package.
-        pkg_file_pairs: Node set to sample ``(source_file, target_file)`` edges.
-    """
-
-    witnesses: dict[frozenset[str], list[str]]
-    pkg_files: dict[str, list[str]]
-    pkg_file_pairs: dict[frozenset[str], list[FilePair]]
-
-
-def _cycle_blocker(
-    rule: str, cycle_set: frozenset[str], evidence: CycleEvidence
-) -> Blocker:
-    """Build one Blocker for a single package-cycle node set."""
-    ordered = sorted(cycle_set)
-    first_pkg = ordered[0]
-    files = evidence.pkg_files.get(first_pkg)
-    witness = evidence.witnesses.get(cycle_set)
-    pairs = evidence.pkg_file_pairs.get(cycle_set, [])
-    first = pairs[0] if pairs else None
-    path = first[0] if first else (files[0] if files else first_pkg)
-    pair_text = ", ".join(f"{pair[0]} -> {pair[1]}" for pair in pairs)
-    details: list[str] = []
-    if witness:
-        details.append(f"chain: {' -> '.join(witness)}")
-    if pair_text:
-        details.append(f"files: {pair_text}")
-    suffix = f" ({'; '.join(details)})" if details else ""
-    cycle_label = " <-> ".join(ordered)
-    message = f"package cycle: {cycle_label}{suffix}"
-    return Blocker(
-        rule=rule,
-        message=message,
-        path=path,
-        line=first.line if isinstance(first, FileEdge) else None,
-        order=(len(cycle_set), tuple(ordered)),
-    )
-
-
-GraphParts = tuple[dict[str, set[str]], dict[str, list[str]], Any]
-
-
-@dataclass(slots=True, frozen=True)
-class PackageCycleQuery:
-    """Inputs for standalone per-language package-cycle queries."""
-
-    files: list[str]
-    read_text: Any
-    limits: Any
-    root: Path = Path(".")
-    init_dirs: set[str] = field(default_factory=set)
-
-
-def package_cycle_blockers(
-    rule: str,
-    query: PackageCycleQuery,
-    build_graph: Callable[[list[str], Any], GraphParts],
-) -> list[Blocker]:
-    """Run cycle enumeration and whitelist filtering for one language graph."""
-    adj, pkg_files, pair_examples = build_graph(query.files, query.read_text)
-    witnesses = simple_cycle_sets(adj)
-    allowed = {frozenset(entry) for entry in query.limits.allow_cycles}
-    to_report = [cs for cs in witnesses if cs not in allowed]
-    evidence = CycleEvidence(
-        witnesses=witnesses,
-        pkg_files=pkg_files,
-        pkg_file_pairs=witness_pairs(witnesses, pair_examples),
-    )
-    return format_cycle_blockers(rule, to_report, evidence, query.limits.ignore_cycles)
-
-
-def format_cycle_blockers(
-    rule: str,
-    nodes: Iterable[frozenset[str]],
-    evidence: CycleEvidence,
-    ignore_patterns: list[str],
-) -> list[Blocker]:
-    """Format filtered package-cycle node sets into deterministic blockers.
-
-    Node sets are ordered by ``(len(node_set), sorted(node_set))``. Any blocker
-    whose message contains a non-empty substring from ``ignore_patterns`` is
-    skipped.
-    """
-    patterns = [pattern for pattern in ignore_patterns if pattern]
-    blockers: list[Blocker] = []
-    for cycle_set in sorted(nodes, key=lambda item: (len(item), sorted(item))):
-        blocker = _cycle_blocker(rule, cycle_set, evidence)
-        if any(pattern in blocker.message for pattern in patterns):
-            continue
-        blockers.append(blocker)
-    return blockers
-
-
-__all__ = [
-    "CycleEvidence",
-    "FileEdge",
-    "GraphParts",
-    "MAX_CYCLE_SETS",
-    "PackageCycleLimits",
-    "PackageCycleQuery",
-    "PythonPackageCycleLimits",
-    "TypeScriptPackageCycleLimits",
-    "ZigPackageCycleLimits",
-    "_CycleSearch",
-    "format_cycle_blockers",
-    "package_cycle_blockers",
-    "package_dir",
-    "rel_join",
-    "simple_cycle_sets",
-    "strong_components",
-    "witness_pairs",
-]

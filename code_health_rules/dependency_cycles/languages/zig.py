@@ -1,4 +1,4 @@
-"""Zig package cross-reference cycle detection."""
+"""Resolve Zig file and module imports to repository files."""
 
 from __future__ import annotations
 
@@ -10,20 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from code_health.rules import Blocker
 from tree_sitter_language_pack import get_parser
 
-from .graph import (
-    FileEdge,
-    GraphParts,
-    PackageCycleQuery,
-    ZigPackageCycleLimits,
-    package_cycle_blockers,
-    package_dir,
-    rel_join,
-)
-
-MAX_PAIR_EXAMPLES = 3
+from ..graph import FileEdge, rel_join
 
 
 @dataclass(slots=True, frozen=True)
@@ -395,45 +384,4 @@ def import_edges(
             yield FileEdge(source, target, line)
 
 
-def _record_edge(
-    pair: FileEdge,
-    pkg_adj: dict[str, set[str]],
-    pair_examples: dict[tuple[str, str], list[FileEdge]],
-) -> None:
-    """Record one cross-package file dependency and keep sample file pairs."""
-    src_pkg = package_dir(pair.source, is_python=False, py_init_dirs=set())
-    dst_pkg = package_dir(pair.target, is_python=False, py_init_dirs=set())
-    if src_pkg == dst_pkg:
-        return
-    edge = (src_pkg, dst_pkg)
-    pkg_adj.setdefault(src_pkg, set()).add(dst_pkg)
-    examples = pair_examples.setdefault(edge, [])
-    if len(examples) < MAX_PAIR_EXAMPLES and all(p[:2] != pair[:2] for p in examples):
-        examples.append(pair)
-
-
-def find_package_cycles(
-    query: PackageCycleQuery,
-) -> list[Blocker]:
-    """Find Zig package-level cross-reference cycles."""
-    limits = query.limits
-    assert isinstance(limits, ZigPackageCycleLimits)
-
-    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
-        """Build package adjacency and representative pairs from scoped imports."""
-        pkg_files: dict[str, list[str]] = {}
-        pkg_adj: dict[str, set[str]] = {}
-        pair_examples: dict[tuple[str, str], list[FileEdge]] = {}
-        for source in sorted(files):
-            pkg = package_dir(source, is_python=False, py_init_dirs=set())
-            pkg_files.setdefault(pkg, []).append(source)
-        for edge in import_edges(
-            query.root, set(files), read_text, lambda _: limits.include_zig_tests
-        ):
-            _record_edge(edge, pkg_adj, pair_examples)
-        return pkg_adj, pkg_files, pair_examples
-
-    return package_cycle_blockers("zig-package-cycle", query, graph_builder)
-
-
-__all__ = ["find_package_cycles", "import_edges", "resolved_imports"]
+__all__ = ["import_edges", "resolved_imports"]

@@ -1,28 +1,18 @@
-"""Resolve TypeScript and JavaScript imports for file and package graphs."""
+"""Resolve TypeScript and JavaScript imports to repository files."""
 
 from __future__ import annotations
 
 import json
 import posixpath
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from code_health.rules import Blocker
 from tree_sitter_language_pack import get_parser
 
-from .graph import (
-    FileEdge,
-    GraphParts,
-    PackageCycleQuery,
-    TypeScriptPackageCycleLimits,
-    package_cycle_blockers,
-    package_dir,
-    rel_join,
-)
+from ..graph import rel_join
 
 TS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 # TypeScript NodeNext probes source and declaration files before emitted JS.
@@ -52,15 +42,6 @@ class _Resolver:
     known: set[str]
     paths: _TsConfigPaths
     exports: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(slots=True)
-class _PackageGraph:
-    """Package-level adjacency list and representative file evidence."""
-
-    adj: dict[str, set[str]] = field(default_factory=dict)
-    pkg_files: dict[str, list[str]] = field(default_factory=dict)
-    edge_examples: dict[tuple[str, str], FileEdge] = field(default_factory=dict)
 
 
 def _match_known(base: str, known: set[str]) -> str | None:
@@ -393,48 +374,4 @@ def _resolve_specifier(source: str, specifier: str, resolver: _Resolver) -> str 
     )
 
 
-def _record_file_edges(
-    source: str, content: str, resolver: _Resolver, graph: _PackageGraph
-) -> None:
-    """Extract imports from one file and add cross-package edges to graph."""
-    src_pkg = package_dir(source, is_python=False, py_init_dirs=set())
-    for target, line in resolved_imports(source, content, resolver):
-        dst_pkg = package_dir(target, is_python=False, py_init_dirs=set())
-        if dst_pkg == src_pkg:
-            continue
-        graph.adj.setdefault(src_pkg, set()).add(dst_pkg)
-        graph.edge_examples.setdefault(
-            (src_pkg, dst_pkg), FileEdge(source, target, line)
-        )
-
-
-def find_package_cycles(
-    query: PackageCycleQuery,
-) -> list[Blocker]:
-    """Find TypeScript/JavaScript package-level cross-reference cycles."""
-    limits = query.limits
-    assert isinstance(limits, TypeScriptPackageCycleLimits)
-    resolver = make_resolver(query.root, set(query.files), limits.tsconfig)
-
-    return package_cycle_blockers(
-        "typescript-package-cycle", query, _make_builder(resolver)
-    )
-
-
-def _make_builder(resolver: _Resolver) -> Callable:
-    """Return a graph builder closure bound to a TS resolver."""
-
-    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
-        """Build TS package adjacency, file map, and sample file pairs."""
-        graph = _PackageGraph()
-        for rel in sorted(files):
-            graph.pkg_files.setdefault(
-                package_dir(rel, is_python=False, py_init_dirs=set()), []
-            ).append(rel)
-            _record_file_edges(rel, read_text(rel), resolver, graph)
-        return graph.adj, graph.pkg_files, graph.edge_examples
-
-    return graph_builder
-
-
-__all__ = ["find_package_cycles", "make_resolver", "resolved_imports"]
+__all__ = ["make_resolver", "resolved_imports"]

@@ -1,0 +1,4 @@
+id = "dependency-cycles"
+replaces = "dependency-direction"
+api-version = 1
+description = "Detect dependency cycles between sibling files and directories"

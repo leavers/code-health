@@ -1,4 +1,4 @@
-"""Python package cross-reference cycle detection."""
+"""Resolve runtime Python imports to repository files."""
 
 from __future__ import annotations
 
@@ -7,23 +7,11 @@ import os
 import posixpath
 import shlex
 import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
-from code_health.rules import Blocker
-
-from .graph import (
-    FileEdge,
-    GraphParts,
-    PackageCycleQuery,
-    PythonPackageCycleLimits,
-    package_cycle_blockers,
-    package_dir,
-    rel_join,
-)
-
-RULE_NAME = "python-package-cycle"
+from ..graph import rel_join
 
 PRUNED_DIRS = frozenset(
     {
@@ -230,63 +218,6 @@ def resolved_imports(
     return list(targets)
 
 
-def _make_builder(query: PackageCycleQuery) -> Callable:
-    """Bind the standalone package graph to the same Python import roots."""
-    limits = query.limits
-    configured = (
-        limits.import_roots if isinstance(limits, PythonPackageCycleLimits) else []
-    )
-    roots = import_roots(query.root, configured)
-    init_dirs = query.init_dirs
-
-    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
-        """Build Python package adjacency, file map, and sample pairs."""
-        resolver = PythonResolver(set(files), init_dirs, roots)
-        owners = {
-            path: package_dir(path, is_python=True, py_init_dirs=init_dirs)
-            for path in files
-        }
-        adj: dict[str, set[str]] = {}
-        pkg_files: dict[str, list[str]] = {}
-        examples: dict[tuple[str, str], FileEdge] = {}
-        for source in sorted(files):
-            src = owners[source]
-            pkg_files.setdefault(src, []).append(source)
-            for target, line in resolved_imports(source, read_text(source), resolver):
-                dst = owners[target]
-                if src != dst:
-                    adj.setdefault(src, set()).add(dst)
-                    examples.setdefault((src, dst), FileEdge(source, target, line))
-        return adj, pkg_files, examples
-
-    return graph_builder
-
-
-def find_package_cycles(
-    query: PackageCycleQuery,
-) -> list[Blocker]:
-    """Find Python package-level cross-reference cycles.
-
-    Args:
-        query: Package files, reader, and package-cycle limits.
-
-    Returns:
-        Deterministic ``python-package-cycle`` blockers for disallowed cycle sets.
-    """
-    if not query.files:
-        return []
-    return package_cycle_blockers(RULE_NAME, query, _make_builder(query))
-
-
-__all__ = [
-    "PythonResolver",
-    "RULE_NAME",
-    "find_package_cycles",
-    "import_roots",
-    "resolved_imports",
-]
-
-
 def _python_init_dirs(
     repo: Path, selected_files: Iterable[str] | None = None
 ) -> set[str]:
@@ -339,3 +270,6 @@ def _python_init_dirs(
         if has_local_init(rel_parent):
             dirs.add(rel_parent)
     return dirs
+
+
+__all__ = ["PythonResolver", "import_roots", "resolved_imports"]
