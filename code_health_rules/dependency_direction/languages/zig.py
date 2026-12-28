@@ -119,21 +119,35 @@ class _ModuleMap(dict[str, str]):
     def __init__(self, build_tree: Any = None) -> None:
         super().__init__()
         self.build_tree = build_tree
-        self.local: dict[str, dict[str, str | None]] = defaultdict(dict)
+        self.local: dict[str, dict[str, str | None]] = {}
         self.ambiguous: set[str] = set()
 
-    def bind(self, owner: str | None, name: str | None, target: str | None) -> None:
+    def bind(
+        self, local: dict[str, str | None] | None, name: str | None, target: str | None
+    ) -> None:
         """Conflicts and unresolved local overrides must never pick a winner."""
         if not name:
             return
-        if owner:
-            local = self.local[owner]
+        if local is not None:
             local[name] = target if local.get(name, target) == target else None
         if target is None or self.get(name, target) != target:
             self.ambiguous.add(name)
             self.pop(name, None)
         elif name not in self.ambiguous:
             self[name] = target
+
+    def intersect(self, source: str, bindings: dict[str, str | None]) -> None:
+        """A source may only use bindings all its module instances agree on."""
+        previous = self.local.get(source)
+        self.local[source] = (
+            bindings
+            if previous is None
+            else {
+                name: path
+                for name, path in previous.items()
+                if path is not None and bindings.get(name) == path
+            }
+        )
 
     def propagate(self, imports: dict[str, list[tuple[str, int]]]) -> None:
         """Follow relative imports within each module, stopping at other roots."""
@@ -152,19 +166,8 @@ class _ModuleMap(dict[str, str]):
                     for target, _ in imports[source]
                     if target in imports and target not in roots
                 )
-                if source == root:
-                    continue
-                # Shared sources may only use bindings all their roots agree on.
-                previous = self.local.get(source)
-                self.local[source] = (
-                    bindings
-                    if previous is None
-                    else {
-                        name: path
-                        for name, path in previous.items()
-                        if path is not None and bindings.get(name) == path
-                    }
-                )
+                if source != root:
+                    self.intersect(source, bindings)
 
 
 def _ancestor(node: Any, kind: str) -> Any:
@@ -287,26 +290,28 @@ class _Build:
     def modules(self) -> _ModuleMap:
         """Index published names and imports local to each known module root."""
         modules = _ModuleMap(self.root)
+        roots = {call: path for call in self.calls if (path := _root_path(call))}
+        instances: dict[Any, dict[str, str | None]] = {call: {} for call in roots}
         for call in self.calls:
             func, args = _callee(call), _args(call)
-            if func.endswith(".addImport") and len(args) == 2:
+            if func == "b.addModule" and args:
+                modules.bind(None, _literal(args[0]), roots.get(call))
+            if call in instances:
+                for name, target in self._imports(_fields(args[-1]).get(".imports")):
+                    modules.bind(instances[call], name, target)
+            elif func.endswith(".addImport") and len(args) == 2:
                 receiver = call.child_by_field_name("function").child_by_field_name(
                     "object"
                 )
-                owner = _root_path(self.resolve(receiver))
-                if owner:
+                owner = self.resolve(receiver)
+                if owner in instances:
                     modules.bind(
-                        owner, _literal(args[0]), _root_path(self.resolve(args[1]))
+                        instances[owner],
+                        _literal(args[0]),
+                        roots.get(self.resolve(args[1])),
                     )
-            elif func in {"b.createModule", "b.addModule"} and args:
-                owner = _root_path(call)
-                if func == "b.addModule":
-                    modules.bind(None, _literal(args[0]), owner)
-                if not owner:
-                    continue
-                modules.local.setdefault(owner, {})
-                for name, target in self._imports(_fields(args[-1]).get(".imports")):
-                    modules.bind(owner, name, target)
+        for call, path in roots.items():
+            modules.intersect(path, instances[call])
         return modules
 
 
