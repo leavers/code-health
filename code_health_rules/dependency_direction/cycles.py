@@ -1,11 +1,13 @@
-"""Layer policy and orchestration for package cross-reference cycles."""
+"""Resolve imports per layer and report file and package cycles."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from collections import Counter, deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from code_health.rules import Blocker, Context
+from code_health.rules import Blocker, Context, Result
 
 from code_health_rules.shared.metrics import language_of
 
@@ -16,6 +18,7 @@ from .languages import zig as zig_mod
 from .languages.graph import (
     MAX_CYCLE_SETS,
     CycleEvidence,
+    FileEdge,
     GraphParts,
     PackageCycleQuery,
     _CycleSearch,
@@ -35,13 +38,7 @@ LANG_MATCH: dict[str, frozenset[str]] = {
 }
 
 
-def _zig_context_for(repo: Any, limits: Any, known: set[str]) -> Any:
-    """Build a Zig context rooted at the repository's `build.zig`."""
-    return zig_mod._ZigContext(
-        known=known,
-        module_map=zig_mod._parse_build_zig_modules(repo),
-        include_tests=limits.include_zig_tests,
-    )
+type _ResolveImports = Callable[[str, str], list[tuple[str, int]]]
 
 
 def layers_map(ctx: Context[Settings]) -> dict[str, Settings]:
@@ -50,109 +47,126 @@ def layers_map(ctx: Context[Settings]) -> dict[str, Settings]:
 
 
 @dataclass(slots=True)
-class _LangRunInput:
-    """Inputs for building one language's package graph per layer."""
+class _LanguageSources:
+    """Common import targets and package boundaries for one language."""
 
-    context: Context[Settings]
-    pool: list[str]
+    repo: Path
+    lang: str
     known: set[str]
-    cfg_map: dict[str, Settings]
+    init_dirs: set[str]
 
-    def zig_context(self, base: str) -> Any:
-        """Build a cached Zig context for layer ``base``."""
-        return _zig_context_for(self.context.repo, self.cfg_map[base].zig, self.known)
-
-    def ts_resolver(self, base: str) -> Any:
-        """Build a cached TS resolver for layer ``base`` (repo-root paths)."""
-        return typescript_mod._Resolver(
-            known=self.known,
-            paths=typescript_mod._load_tsconfig_paths(
-                self.context.repo, self.cfg_map[base].typescript.tsconfig
-            ),
+    def resolver(self, cfg: Settings) -> _ResolveImports:
+        """Bind one layer's settings to the selected language resolver."""
+        if self.lang == "python":
+            roots = python_mod.import_roots(self.repo, cfg.python.import_roots)
+            resolver = python_mod.PythonResolver(self.known, self.init_dirs, roots)
+            return lambda source, text: python_mod.resolved_imports(
+                source, text, resolver
+            )
+        ts = typescript_mod.make_resolver(
+            self.repo, self.known, cfg.typescript.tsconfig
         )
+        return lambda source, text: typescript_mod.resolved_imports(source, text, ts)
 
 
-def _python_graph_parts(run: _LangRunInput, pkg_lang: str) -> tuple:
-    """Build Python package graph parts for the pool."""
-    init_dirs = python_mod._python_init_dirs(run.context.repo, run.pool)
-    graph = python_mod._build_package_graph(
-        run.pool, run.context.read_text, init_dirs, sorted(run.known)
-    )
-    return (
-        python_mod.RULE_NAME,
-        graph.pkg_files,
-        graph.pair_examples,
-        graph.adj,
-    )
+@dataclass(slots=True)
+class _Graphs:
+    """Two views of the same import edges, with their first source locations."""
+
+    files: dict[str, set[str]] = field(default_factory=dict)
+    lines: dict[tuple[str, str], int] = field(default_factory=dict)
+    packages: dict[str, set[str]] = field(default_factory=dict)
+    pkg_files: dict[str, list[str]] = field(default_factory=dict)
+    examples: dict[tuple[str, str], FileEdge] = field(default_factory=dict)
+
+    def add_edge(self, edge: FileEdge, owners: dict[str, str]) -> None:
+        """Keep the first import of each file and each package pair."""
+        source, target, line = edge
+        self.files.setdefault(source, set()).add(target)
+        if line is not None:
+            self.lines.setdefault((source, target), line)
+        src, dst = owners[source], owners[target]
+        if src != dst:
+            self.packages.setdefault(src, set()).add(dst)
+            self.examples.setdefault((src, dst), edge)
 
 
-def _zig_graph_parts(run: _LangRunInput, pkg_lang: str) -> tuple:
-    """Build Zig package graph parts using per-layer Zig settings."""
-    cache: dict[str, Any] = {}
-    adj: dict[str, set[str]] = {}
-    pkg_files: dict[str, list[str]] = {}
-    pairs: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    for rel in run.pool:
-        base = run.context.governing_base(rel)
-        if base not in cache:
-            cache[base] = run.zig_context(base)
-        for target in zig_mod._file_targets(
-            rel, run.context.read_text(rel), cache[base]
+def _build_graphs(
+    ctx: Context[Settings],
+    lang: str,
+    paths: tuple[str, ...],
+    layers: dict[str, Settings],
+) -> _Graphs:
+    """Parse each selected source once, with its governing layer's resolver."""
+    known = set(paths) & set(ctx.all_present_files())
+    python = lang == "python"
+    init_dirs = python_mod._python_init_dirs(ctx.repo, paths) if python else set()
+    owners = {
+        path: package_dir(path, is_python=python, py_init_dirs=init_dirs)
+        for path in paths
+    }
+    graphs = _Graphs()
+    for source in paths:
+        graphs.pkg_files.setdefault(owners[source], []).append(source)
+    if lang == "zig":
+        for edge in zig_mod.import_edges(
+            ctx.repo,
+            known,
+            ctx.read_text,
+            lambda path: layers[ctx.governing_base(path)].zig.include_zig_tests,
         ):
-            zig_mod._record_edge((rel, target), adj, pairs)
-        pkg_files.setdefault(
-            package_dir(rel, is_python=False, py_init_dirs=set()), []
-        ).append(rel)
-    return "zig-package-cycle", pkg_files, pairs, adj
+            graphs.add_edge(edge, owners)
+        return graphs
+
+    sources = _LanguageSources(ctx.repo, lang, known, init_dirs)
+    resolvers: dict[str, _ResolveImports] = {}
+    for source in paths:
+        base = ctx.governing_base(source)
+        if base not in resolvers:
+            resolvers[base] = sources.resolver(layers[base])
+        for target, line in resolvers[base](source, ctx.read_text(source)):
+            graphs.add_edge(FileEdge(source, target, line=line), owners)
+    return graphs
 
 
-def _ts_graph_parts(run: _LangRunInput, pkg_lang: str) -> tuple:
-    """Build TS package graph parts using per-layer tsconfig settings."""
-    cache: dict[str, Any] = {}
-    graph = typescript_mod._PackageGraph()
-    for rel in run.pool:
-        pkg = package_dir(rel, is_python=False, py_init_dirs=set())
-        graph.pkg_files.setdefault(pkg, []).append(rel)
-        base = run.context.governing_base(rel)
-        if base not in cache:
-            cache[base] = run.ts_resolver(base)
-        typescript_mod._record_file_edges(
-            rel, run.context.read_text(rel), cache[base], graph
-        )
-    return (
-        "typescript-package-cycle",
-        graph.pkg_files,
-        graph.edge_examples,
-        graph.adj,
-    )
+def _file_witness(component: list[str], adj: dict[str, set[str]]) -> list[str]:
+    """Find a shortest real cycle through the first file of a nontrivial SCC."""
+    start = component[0]
+    members = set(component)
+    queue = deque([start])
+    parent = {start: start}
+    while queue:
+        source = queue.popleft()
+        if source != start and start in adj[source]:
+            path = [start, source]
+            while path[-1] != start:
+                path.append(parent[path[-1]])
+            return path[::-1]
+        for target in sorted(adj[source] & members):
+            if target not in parent:
+                parent[target] = source
+                queue.append(target)
+    raise AssertionError("nontrivial SCC has no cycle through its first file")
 
 
-_GRAPH_BUILDERS = {
-    "python": _python_graph_parts,
-    "zig": _zig_graph_parts,
-    "typescript": _ts_graph_parts,
-}
-
-
-def _run_language(pkg_lang: str, run: _LangRunInput) -> tuple:
-    """Build the package graph for one language via its language builder."""
-    return _GRAPH_BUILDERS[pkg_lang](run, pkg_lang)
-
-
-def _eligible_pool(
-    context: Context[Settings],
-    pkg_lang: str,
-    by_base: dict[str, Settings],
-) -> list[str]:
-    """Collect source files enabled and selected for their governing layer."""
-    pool: list[str] = []
-    for rel in context.files_for():
-        if language_of(rel) not in LANG_MATCH[pkg_lang]:
+def _file_blockers(graphs: _Graphs, ignored: list[str]) -> list[Blocker]:
+    """Report one real chain per SCC, retaining legacy SCC ignore matching."""
+    blockers: list[Blocker] = []
+    for component in strong_components(graphs.files):
+        witness = _file_witness(component, graphs.files)
+        text = " -> ".join(witness)
+        legacy = " -> ".join([*component, component[0]])
+        if any(pattern in text or pattern in legacy for pattern in ignored):
             continue
-        base = context.governing_base(rel)
-        if getattr(by_base[base], pkg_lang).package_cycles:
-            pool.append(rel)
-    return sorted(pool)
+        blockers.append(
+            Blocker(
+                rule="dependency-cycle",
+                message=f"cycle: {text}",
+                path=witness[0],
+                line=graphs.lines.get((witness[0], witness[1])),
+            )
+        )
+    return blockers
 
 
 def _collect_patterns(
@@ -204,29 +218,38 @@ class _LayerCyclePolicy:
         return patterns
 
 
-def _find_language_cycles(
-    pkg_lang: str, run: _LangRunInput, policy: _LayerCyclePolicy
-) -> list[Blocker]:
-    """Build one language's package graph and format unexempted cycles."""
-    rule, pkg_files, pairs, adj = _run_language(pkg_lang, run)
-    witnesses = simple_cycle_sets(adj)
+def _package_cycles(lang: str, graphs: _Graphs, policy: _LayerCyclePolicy) -> Result:
+    """Keep exact cycle blockers and summarize reported cycles by SCC."""
+    components = strong_components(graphs.packages)
+    search = _CycleSearch(limit=MAX_CYCLE_SETS)
+    for component in components:
+        search.run_component(component, graphs.packages)
+    witnesses = search.result
     evidence = CycleEvidence(
         witnesses=witnesses,
-        pkg_files=pkg_files,
-        pkg_file_pairs=witness_pairs(witnesses, pairs),
+        pkg_files=graphs.pkg_files,
+        pkg_file_pairs=witness_pairs(witnesses, graphs.examples),
     )
-    candidates: list[frozenset[str]] = []
-    ignore_map: dict[frozenset[str], list[str]] = {}
-    for cs in witnesses:
-        if policy.is_allowed(pkg_lang, cs):
+    result = Result()
+    groups = {pkg: comp[0] for comp in components for pkg in comp}
+    counts: Counter[str] = Counter()
+    for cs, chain in witnesses.items():
+        if policy.is_allowed(lang, cs):
             continue
-        ignore_map[cs] = policy.ignore_patterns(pkg_lang, cs)
-        candidates.append(cs)
-    by_set = {
-        cs: format_cycle_blockers(rule, [cs], evidence, ignore_map[cs])
-        for cs in candidates
-    }
-    return [b for cs in candidates for b in by_set[cs]]
+        blockers = format_cycle_blockers(
+            f"{lang}-package-cycle", [cs], evidence, policy.ignore_patterns(lang, cs)
+        )
+        if blockers:
+            result.blockers.extend(blockers)
+            counts[groups[chain[0]]] += 1
+    for component in components:
+        if count := counts[component[0]]:
+            noun = "cycle" if count == 1 else "cycles"
+            result.notes.append(
+                f"{lang} package SCC ({len(component)} packages, "
+                f"{count} reported {noun}): {', '.join(component)}"
+            )
+    return result
 
 
 def sort_dedup_blockers(blockers: list[Blocker]) -> list[Blocker]:
@@ -240,34 +263,32 @@ def sort_dedup_blockers(blockers: list[Blocker]) -> list[Blocker]:
     return regular + cycles_sorted
 
 
+def language_cycles(
+    context: Context[Settings], lang: str, paths: tuple[str, ...]
+) -> Result:
+    """Run file and package checks for one language in a single worker."""
+    policy = _LayerCyclePolicy.from_context(context)
+    graphs = _build_graphs(context, lang, paths, policy.by_base)
+    result = _package_cycles(lang, graphs, policy)
+    result.blockers[:0] = _file_blockers(graphs, context.merged_config.ignore_cycles)
+    return result
+
+
 def language_package_blockers(
     context: Context[Settings], pkg_lang: str, pool: list[str]
 ) -> list[Blocker]:
-    """Run package-level cross-reference checks for one enabled language pool."""
-    if not pool:
-        return []
-    by_base = layers_map(context)
-    policy = _LayerCyclePolicy(by_base)
-    repo_files = set(context.all_present_files())
-    selected = set(context.files_for())
-    known = {
-        rel for rel in repo_files & selected if language_of(rel) in LANG_MATCH[pkg_lang]
-    }
-    run = _LangRunInput(
-        context=context,
-        pool=pool,
-        known=known,
-        cfg_map=by_base,
-    )
-    return sort_dedup_blockers(_find_language_cycles(pkg_lang, run, policy))
+    """Run package-level cross-reference checks for one selected language pool."""
+    policy = _LayerCyclePolicy.from_context(context)
+    graphs = _build_graphs(context, pkg_lang, tuple(sorted(pool)), policy.by_base)
+    return sort_dedup_blockers(_package_cycles(pkg_lang, graphs, policy).blockers)
 
 
 def package_blockers(context: Context[Settings]) -> list[Blocker]:
     """Run package-level cross-reference checks across enabled config layers."""
-    by_base = layers_map(context)
+    selected = context.files_for()
     blockers: list[Blocker] = []
-    for pkg_lang in LANG_MATCH:
-        pool = _eligible_pool(context, pkg_lang, by_base)
+    for pkg_lang, match in LANG_MATCH.items():
+        pool = sorted(rel for rel in selected if language_of(rel) in match)
         if not pool:
             continue
         blockers.extend(language_package_blockers(context, pkg_lang, pool))
@@ -295,6 +316,7 @@ __all__ = [
     "_CycleSearch",
     "format_cycle_blockers",
     "language_of",
+    "language_cycles",
     "language_package_blockers",
     "layers_map",
     "package_blockers",

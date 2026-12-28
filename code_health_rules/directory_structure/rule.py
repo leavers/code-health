@@ -30,11 +30,6 @@ def _directory_excluded(directory: str, patterns: list[str]) -> bool:
     )
 
 
-def _is_singleton(directory: str, count: int) -> bool:
-    """Return whether a non-root directory has exactly one counted file."""
-    return count == 1 and PurePosixPath(directory).as_posix() not in (".", "")
-
-
 def _directory_blocker(directory: str, count: int, max_files: int) -> Blocker | None:
     """Return the count blocker when a directory exceeds the file limit."""
     if count <= max_files:
@@ -66,13 +61,14 @@ def _singleton_blocker(directory: str, parent_count: int, max_files: int) -> Blo
 
 def _directory_violations(
     directory: str,
-    count: int,
     counts: dict[str, int],
+    non_leaves: set[str],
     config: Settings,
 ) -> list[Blocker]:
     """Return blockers for one counted directory."""
+    count = counts[directory]
     over_limit = count > config.max_code_files
-    singleton = _is_singleton(directory, count)
+    singleton = count == 1 and directory not in non_leaves
     blockers: list[Blocker] = []
     if over_limit and not _directory_excluded(directory, config.count_excludes):
         blocker = _directory_blocker(directory, count, config.max_code_files)
@@ -134,11 +130,16 @@ class Rule(Task[Settings]):
             if _counted_directory(path, config) is not None:
                 counts[parent] = counts.get(parent, 0) + 1
 
+        non_leaves = {
+            ancestor.as_posix()
+            for directory in counts
+            for ancestor in PurePosixPath(directory).parents
+        }
         blockers: list[Blocker] = []
         for directory in sorted(counts):
             blockers.extend(
                 _directory_violations(
-                    directory, counts[directory], counts, settings[directory]
+                    directory, counts, non_leaves, settings[directory]
                 )
             )
         notes = _hidden_notes(ctx, settings)

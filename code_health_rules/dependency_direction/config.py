@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import posixpath
 from dataclasses import dataclass, field
+from pathlib import PureWindowsPath
 from typing import Any
 
 from code_health.rules import ConfigError, Options
 
 from .languages.graph import (
     PackageCycleLimits,
+    PythonPackageCycleLimits,
     TypeScriptPackageCycleLimits,
     ZigPackageCycleLimits,
 )
@@ -36,6 +38,19 @@ def _resolve_dep_path(raw_path: str, rel_dir: str, label: str) -> str:
     )
     if resolved == ".." or resolved.startswith(("../", "/")):
         raise ConfigError(f"{label} path {raw_path!r} escapes repository root")
+    return resolved
+
+
+def _resolve_import_roots(roots: list[Any], base: str) -> list[str]:
+    """Validate explicit Python roots and rebase only where declared."""
+    label = "dependency-direction.python.import-roots"
+    resolved: list[str] = []
+    for root in roots:
+        if not isinstance(root, str):
+            raise ConfigError(f"{label} entries must be strings")
+        if PureWindowsPath(root.strip()).drive or "\x00" in root:
+            raise ConfigError(f"{label} path {root!r} must be relative and non-empty")
+        resolved.append(_resolve_dep_path(root.replace("\\", "/"), base, label))
     return resolved
 
 
@@ -119,7 +134,7 @@ class Settings(Options):
     """Dependency graph configuration."""
 
     ignore_cycles: list[str] = field(default_factory=list)
-    python: PackageCycleLimits = field(default_factory=PackageCycleLimits)
+    python: PythonPackageCycleLimits = field(default_factory=PythonPackageCycleLimits)
     zig: ZigPackageCycleLimits = field(default_factory=ZigPackageCycleLimits)
     typescript: TypeScriptPackageCycleLimits = field(
         default_factory=TypeScriptPackageCycleLimits
@@ -127,22 +142,26 @@ class Settings(Options):
 
     @classmethod
     def prepare(cls, raw: dict[str, Any], base: str) -> None:
-        """Rebase relative package and tsconfig paths in one config layer."""
+        """Rebase package, import root and tsconfig paths in one config layer."""
         for lang in _LANG_SECTIONS:
             table = raw.get(lang)
             if not isinstance(table, dict):
                 continue
-            if "allow_cycles" in table and isinstance(table["allow_cycles"], list):
+            if "package_cycles" in table:
+                raise ConfigError(
+                    f"dependency-direction.{lang}.package-cycles was removed. "
+                    "Delete the key. Package cycle checks always run."
+                )
+            roots = table.get("import_roots")
+            if lang == "python" and isinstance(roots, list):
+                table["import_roots"] = _resolve_import_roots(roots, base)
+            if isinstance(table.get("allow_cycles"), list):
                 table["allow_cycles"] = _resolve_allow_cycles(
                     table["allow_cycles"],
                     base,
                     f"dependency-direction.{lang}.allow-cycles",
                 )
-            if (
-                lang == "typescript"
-                and "tsconfig" in table
-                and isinstance(table["tsconfig"], str)
-            ):
+            if lang == "typescript" and isinstance(table.get("tsconfig"), str):
                 table["tsconfig"] = _resolve_dep_path(
                     table["tsconfig"],
                     base,
@@ -186,6 +205,7 @@ class Settings(Options):
 
 __all__ = [
     "PackageCycleLimits",
+    "PythonPackageCycleLimits",
     "Settings",
     "TypeScriptPackageCycleLimits",
     "ZigPackageCycleLimits",

@@ -5,15 +5,19 @@ from __future__ import annotations
 import ast
 import os
 import posixpath
+import shlex
+import tomllib
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
 
 from code_health.rules import Blocker
 
 from .graph import (
+    FileEdge,
     GraphParts,
     PackageCycleQuery,
+    PythonPackageCycleLimits,
     package_cycle_blockers,
     package_dir,
     rel_join,
@@ -27,7 +31,6 @@ PRUNED_DIRS = frozenset(
         ".venv",
         ".zig-cache",
         "dist",
-        "experiments",
         "node_modules",
         "playwright-report",
         "test-results",
@@ -47,28 +50,45 @@ def _climb(directory: str, steps: int) -> str | None:
     return "/".join(parts)
 
 
-def _candidate_prefixes(
-    source: str, level: int, module: str, py_init_dirs: set[str]
-) -> list[str]:
-    """Return ordered candidate module path prefixes for one Python import."""
-    directory = source.rsplit("/", 1)[0] if "/" in source else ""
-    rel_module = module.replace(".", "/")
-    if level > 0:
-        base = _climb(directory, level - 1)
-        if base is None:
+def _pytest_pythonpath(repo: Path) -> list[str]:
+    """Read pytest's native or ini-style search paths without loading the project."""
+    project = repo / "pyproject.toml"
+    try:
+        if not project.is_file() or not project.resolve().is_relative_to(repo):
             return []
-        if not rel_module:
-            return [base]
-        joined = rel_join(base, rel_module)
-        return [joined] if joined is not None else []
-    if not rel_module:
+        tool = tomllib.loads(project.read_text(encoding="utf-8")).get("tool")
+        pytest = tool.get("pytest") if isinstance(tool, dict) else None
+        if not isinstance(pytest, dict):
+            return []
+        options = pytest.get("ini_options", pytest)
+        paths = options.get("pythonpath") if isinstance(options, dict) else None
+        if isinstance(paths, str):
+            return shlex.split(paths)
+        return paths if isinstance(paths, list) else []
+    except OSError, ValueError, RecursionError:
         return []
-    prefixes: list[str] = []
-    for root in _absolute_roots(directory, py_init_dirs):
-        joined = rel_join(root, rel_module)
-        if joined is not None:
-            prefixes.append(joined)
-    return prefixes
+
+
+def import_roots(repo: Path, configured: list[str]) -> tuple[str, ...]:
+    """Collect repository-local roots in explicit, pytest, then src layout order."""
+    repo = repo.resolve()
+    paths = [*configured, *_pytest_pythonpath(repo)]
+    src = repo / "src"
+    if src.is_dir() and not any((p / "__init__.py").is_file() for p in (repo, src)):
+        paths.append("src")
+    roots: dict[str, None] = {}
+    for path in paths:
+        if not isinstance(path, str) or not path.strip() or PureWindowsPath(path).drive:
+            continue
+        root = rel_join("", path)
+        if root is None or "\x00" in root:
+            continue
+        try:
+            if (repo / root).resolve().is_relative_to(repo):
+                roots[root] = None
+        except OSError:
+            continue
+    return tuple(roots)
 
 
 def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
@@ -78,8 +98,7 @@ def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     more namespace-package gaps without ``__init__.py``), search only the
     directory containing the outermost regular package and the repository root;
     intermediate directories under a regular package are never import roots.
-    Otherwise, search the outermost non-package directory and the repository
-    root.
+    Standalone scripts may also import files in their own directory.
     """
     if "" in py_init_dirs:
         return [""]
@@ -92,7 +111,7 @@ def _absolute_roots(directory: str, py_init_dirs: set[str]) -> list[str]:
     pos = next((i for i, d in enumerate(chain) if d in py_init_dirs), None)
     if pos is not None:
         return [chain[pos - 1], ""] if pos > 0 else [""]
-    return [chain[0], ""] if chain else [""]
+    return [directory, chain[0], ""] if chain else [""]
 
 
 def _best_module(prefix: str, known: set[str]) -> str | None:
@@ -152,123 +171,93 @@ class _RuntimeImportVisitor(ast.NodeVisitor):
 class _PythonImportEnv:
     """Resolution environment for Python module specifiers."""
 
-    source: str
+    directory: str
+    known: set[str]
+    roots: tuple[str, ...]
+
+    def resolve(self, level: int, module: str, name: str = "") -> str | None:
+        """Prefer an imported submodule, falling back to its defining module."""
+        roots = self.roots
+        if level:
+            base = _climb(self.directory, level - 1)
+            if base is None:
+                return None
+            roots = (base,)
+        for root in roots:
+            prefix = posixpath.join(root, module.replace(".", "/")) if module else root
+            if name and name != "*":
+                child = _best_module(posixpath.join(prefix, name), self.known)
+                if child is not None:
+                    return child
+            target = _best_module(prefix, self.known)
+            if target is not None:
+                return target
+        return None
+
+
+@dataclass(slots=True, frozen=True)
+class PythonResolver:
+    """Import targets, package boundaries and search roots for one config layer."""
+
     known: set[str]
     py_init_dirs: set[str]
+    roots: tuple[str, ...]
 
 
-def _resolve_python_in(env: _PythonImportEnv, level: int, module: str) -> list[str]:
-    """Resolve a Python reference inside a prepared environment."""
-    prefixes = _candidate_prefixes(env.source, level, module, env.py_init_dirs)
-    for prefix in prefixes:
-        match = _best_module(prefix, env.known)
-        if match is not None:
-            return [match]
-    return []
-
-
-def _resolve_import_node(
-    env: _PythonImportEnv, node: ast.Import | ast.ImportFrom
-) -> list[str]:
-    """Resolve one runtime import AST node to zero or more known file paths."""
-    if isinstance(node, ast.Import):
-        targets: list[str] = []
-        for alias in node.names:
-            targets.extend(_resolve_python_in(env, 0, alias.name))
-        return targets
-
-    module = node.module or ""
-    level = node.level
-    targets = _resolve_python_in(env, level, module)
-    for alias in node.names:
-        if alias.name == "*":
-            continue
-        sub_module = f"{module}.{alias.name}" if module else alias.name
-        targets.extend(_resolve_python_in(env, level, sub_module))
-    return targets
-
-
-def _file_targets(
-    source: str,
-    content: str,
-    known: set[str],
-    py_init_dirs: set[str],
-) -> list[str]:
-    """Parse one Python file and return deduplicated runtime import targets."""
+def resolved_imports(
+    source: str, content: str, resolver: PythonResolver
+) -> list[tuple[str, int]]:
+    """Return runtime import targets with their 1-based statement lines."""
+    visitor = _RuntimeImportVisitor()
     try:
         tree = ast.parse(content.removeprefix("\ufeff"), filename=source)
-    except SyntaxError:
+        visitor.visit(tree)
+    except SyntaxError, ValueError, RecursionError:
         return []
-    visitor = _RuntimeImportVisitor()
-    visitor.visit(tree)
-    seen: set[str] = set()
-    targets: list[str] = []
-    env = _PythonImportEnv(source=source, known=known, py_init_dirs=py_init_dirs)
+    directory = posixpath.dirname(source)
+    local_roots = _absolute_roots(directory, resolver.py_init_dirs)
+    search = dict.fromkeys((*resolver.roots, *local_roots))
+    env = _PythonImportEnv(directory, resolver.known, tuple(search))
+    targets: dict[tuple[str, int], None] = {}
     for node in visitor.imports:
-        for target in _resolve_import_node(env, node):
-            if target not in seen:
-                seen.add(target)
-                targets.append(target)
-    return targets
+        for alias in node.names:
+            if isinstance(node, ast.Import):
+                target = env.resolve(0, alias.name)
+            else:
+                target = env.resolve(node.level, node.module or "", alias.name)
+            if target is not None:
+                targets[target, node.lineno] = None
+    return list(targets)
 
 
-@dataclass(slots=True)
-class _PackageGraph:
-    """Directed package dependency graph and sample file-level edges."""
-
-    pkg_of: dict[str, str]
-    pkg_files: dict[str, list[str]]
-    adj: dict[str, set[str]] = field(default_factory=dict)
-    pair_examples: dict[tuple[str, str], list[tuple[str, str]]] = field(
-        default_factory=dict
+def _make_builder(query: PackageCycleQuery) -> Callable:
+    """Bind the standalone package graph to the same Python import roots."""
+    limits = query.limits
+    configured = (
+        limits.import_roots if isinstance(limits, PythonPackageCycleLimits) else []
     )
-
-    def add_edge(self, source: str, target: str) -> None:
-        """Record a cross-package edge between two distinct packages."""
-        src_pkg = self.pkg_of[source]
-        dst_pkg = self.pkg_of[target]
-        if src_pkg == dst_pkg:
-            return
-        self.adj.setdefault(src_pkg, set()).add(dst_pkg)
-        examples = self.pair_examples.setdefault((src_pkg, dst_pkg), [])
-        pair = (source, target)
-        if pair not in examples and len(examples) < 2:
-            examples.append(pair)
-
-
-def _build_package_graph(
-    files: list[str],
-    read_text: Callable[[str], str],
-    py_init_dirs: set[str],
-    known_files: list[str] | None = None,
-) -> _PackageGraph:
-    """Map Python files to packages and collect cross-package runtime import edges."""
-    ordered = sorted(files)
-    known = set(known_files) if known_files is not None else set(ordered)
-    pkg_of: dict[str, str] = {}
-    pkg_files: dict[str, list[str]] = {}
-    for rel in ordered:
-        pkg = package_dir(rel, is_python=True, py_init_dirs=py_init_dirs)
-        pkg_of[rel] = pkg
-        pkg_files.setdefault(pkg, []).append(rel)
-
-    graph = _PackageGraph(pkg_of=pkg_of, pkg_files=pkg_files)
-    for rel in known:
-        if rel not in pkg_of:
-            pkg_of[rel] = package_dir(rel, is_python=True, py_init_dirs=py_init_dirs)
-    for source in ordered:
-        for target in _file_targets(source, read_text(source), known, py_init_dirs):
-            graph.add_edge(source, target)
-    return graph
-
-
-def _make_builder(py_init_dirs: set[str]) -> Callable:
-    """Return a graph builder closure bound to ``py_init_dirs``."""
+    roots = import_roots(query.root, configured)
+    init_dirs = query.init_dirs
 
     def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
         """Build Python package adjacency, file map, and sample pairs."""
-        graph = _build_package_graph(files, read_text, py_init_dirs)
-        return graph.adj, graph.pkg_files, graph.pair_examples
+        resolver = PythonResolver(set(files), init_dirs, roots)
+        owners = {
+            path: package_dir(path, is_python=True, py_init_dirs=init_dirs)
+            for path in files
+        }
+        adj: dict[str, set[str]] = {}
+        pkg_files: dict[str, list[str]] = {}
+        examples: dict[tuple[str, str], FileEdge] = {}
+        for source in sorted(files):
+            src = owners[source]
+            pkg_files.setdefault(src, []).append(source)
+            for target, line in resolved_imports(source, read_text(source), resolver):
+                dst = owners[target]
+                if src != dst:
+                    adj.setdefault(src, set()).add(dst)
+                    examples.setdefault((src, dst), FileEdge(source, target, line))
+        return adj, pkg_files, examples
 
     return graph_builder
 
@@ -286,10 +275,16 @@ def find_package_cycles(
     """
     if not query.files:
         return []
-    return package_cycle_blockers(RULE_NAME, query, _make_builder(query.init_dirs))
+    return package_cycle_blockers(RULE_NAME, query, _make_builder(query))
 
 
-__all__ = ["RULE_NAME", "find_package_cycles"]
+__all__ = [
+    "PythonResolver",
+    "RULE_NAME",
+    "find_package_cycles",
+    "import_roots",
+    "resolved_imports",
+]
 
 
 def _python_init_dirs(
@@ -297,9 +292,8 @@ def _python_init_dirs(
 ) -> set[str]:
     """Collect repo-relative directories physically containing ``__init__.py``.
 
-    Ancestor directories of ``selected_files`` (plus their targets) are checked
-    directly so explicit ``includes`` into pruned trees (`experiments`, `.venv`,
-    etc.) keep physical package boundaries; non-pruned trees are also walked.
+    Check ancestors of ``selected_files`` directly to preserve package boundaries
+    in explicitly included trees such as ``.venv`` that the walk skips.
     """
     root_resolved = repo.resolve()
 

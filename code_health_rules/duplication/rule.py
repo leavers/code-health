@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import Any
 
 from code_health.rules import Blocker, Context, Result, Task
@@ -97,6 +99,13 @@ def _merge(occurrences: list[Occurrence]) -> list[Occurrence]:
     return runs
 
 
+def _compared_lines(run: Occurrence, lines: list[tuple[int, str]]) -> int:
+    """Count normalized lines within the merged run's source range."""
+    start = bisect_left(lines, run.start, key=itemgetter(0))
+    end = bisect_right(lines, run.end, key=itemgetter(0))
+    return end - start
+
+
 def _groups(
     files: dict[str, list[tuple[int, str]]], min_lines: int
 ) -> list[tuple[int, list[Occurrence]]]:
@@ -113,7 +122,8 @@ def _groups(
         if key in seen:
             continue
         seen.add(key)
-        merged.append((min(run.end - run.start + 1 for run in runs), runs))
+        compared = min(_compared_lines(run, files[run.path]) for run in runs)
+        merged.append((compared, runs))
     return merged
 
 

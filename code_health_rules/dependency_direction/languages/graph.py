@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from code_health.rules import Blocker, ExecutionError
 
@@ -18,9 +18,15 @@ MAX_CYCLE_SETS = 50_000
 class PackageCycleLimits:
     """Per-language package cross-reference settings."""
 
-    package_cycles: bool = False
     allow_cycles: list[list[str]] = field(default_factory=list)
     ignore_cycles: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class PythonPackageCycleLimits(PackageCycleLimits):
+    """Python package cycle settings."""
+
+    import_roots: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -349,14 +355,25 @@ def rel_join(directory: str, relative: str) -> str | None:
     return "" if joined == "." else joined
 
 
+class FileEdge(NamedTuple):
+    """A resolved import, optionally located at a one-based source line."""
+
+    source: str
+    target: str
+    line: int | None = None
+
+
+type FilePair = tuple[str, str] | FileEdge
+
+
 def witness_pairs(
     witnesses: dict[frozenset[str], list[str]],
     pair_examples: dict[tuple[str, str], Any],
-) -> dict[frozenset[str], list[tuple[str, str]]]:
+) -> dict[frozenset[str], list[FilePair]]:
     """Select one representative file edge per step along each witness cycle."""
-    result: dict[frozenset[str], list[tuple[str, str]]] = {}
+    result: dict[frozenset[str], list[FilePair]] = {}
     for cycle_set, witness in witnesses.items():
-        pairs: list[tuple[str, str]] = []
+        pairs: list[FilePair] = []
         for src_pkg, dst_pkg in zip(witness, witness[1:]):
             entry = pair_examples.get((src_pkg, dst_pkg))
             if isinstance(entry, tuple):
@@ -379,7 +396,7 @@ class CycleEvidence:
 
     witnesses: dict[frozenset[str], list[str]]
     pkg_files: dict[str, list[str]]
-    pkg_file_pairs: dict[frozenset[str], list[tuple[str, str]]]
+    pkg_file_pairs: dict[frozenset[str], list[FilePair]]
 
 
 def _cycle_blocker(
@@ -389,10 +406,11 @@ def _cycle_blocker(
     ordered = sorted(cycle_set)
     first_pkg = ordered[0]
     files = evidence.pkg_files.get(first_pkg)
-    path = files[0] if files else first_pkg
     witness = evidence.witnesses.get(cycle_set)
     pairs = evidence.pkg_file_pairs.get(cycle_set, [])
-    pair_text = ", ".join(f"{src} -> {dst}" for src, dst in pairs)
+    first = pairs[0] if pairs else None
+    path = first[0] if first else (files[0] if files else first_pkg)
+    pair_text = ", ".join(f"{pair[0]} -> {pair[1]}" for pair in pairs)
     details: list[str] = []
     if witness:
         details.append(f"chain: {' -> '.join(witness)}")
@@ -405,6 +423,7 @@ def _cycle_blocker(
         rule=rule,
         message=message,
         path=path,
+        line=first.line if isinstance(first, FileEdge) else None,
         order=(len(cycle_set), tuple(ordered)),
     )
 
@@ -465,10 +484,12 @@ def format_cycle_blockers(
 
 __all__ = [
     "CycleEvidence",
+    "FileEdge",
     "GraphParts",
     "MAX_CYCLE_SETS",
     "PackageCycleLimits",
     "PackageCycleQuery",
+    "PythonPackageCycleLimits",
     "TypeScriptPackageCycleLimits",
     "ZigPackageCycleLimits",
     "_CycleSearch",

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from code_health.rules import Blocker
+from tree_sitter_language_pack import get_parser
 
 from .graph import (
+    FileEdge,
     GraphParts,
     PackageCycleQuery,
     ZigPackageCycleLimits,
@@ -19,12 +23,6 @@ from .graph import (
     rel_join,
 )
 
-ADD_MODULE_RE = re.compile(r'addModule\(\s*"([^"]+)"')
-ROOT_SOURCE_RE = re.compile(
-    r"root_source_file\s*=\s*"
-    r'(?:b?\.path\(\s*"([^"]+)"\s*\)|\.\{\s*\.cwd_relative\s*=\s*"([^"]+)")'
-)
-ZIG_IMPORT_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
 MAX_PAIR_EXAMPLES = 3
 
 
@@ -34,47 +32,285 @@ class _ZigContext:
 
     known: set[str]
     module_map: dict[str, str]
-    include_tests: bool
+    include_tests: bool = False
 
 
-def _blank_range(out: list[str], start: int, end: int) -> None:
-    """Replace non-newline characters in out[start:end] with spaces."""
-    for pos in range(start, end):
-        if out[pos] != "\n":
-            out[pos] = " "
+# Keep the legacy block-comment extension without touching Zig strings or // lines.
+_LEXEMES = re.compile(
+    r'//[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*[\s\S]*?\*/'
+)
 
 
-def _comment_end(content: str, idx: int) -> int | None:
-    """Return exclusive end index of a comment starting at idx, else None."""
-    pair = content[idx : idx + 2]
-    if pair in ("//", "\\\\"):
-        return _skip_to_line_end(content, idx)
-    if pair == "/*":
-        close = content.find("*/", idx + 2)
-        return len(content) if close == -1 else close + 2
+def _parse(content: str) -> Any:
+    """Parse Zig source while preserving original line numbers."""
+    if "/*" in content:
+        content = _LEXEMES.sub(
+            lambda m: " " + "\n" * m[0].count("\n") if m[0].startswith("/*") else m[0],
+            content,
+        )
+    return get_parser("zig").parse(content.encode()).root_node
+
+
+def _nodes(root: Any, *, skip_tests: bool = False) -> Iterator[Any]:
+    """Walk syntax nodes in source order, pruning entire test declarations."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if skip_tests and node.type == "test_declaration":
+            continue
+        yield node
+        stack.extend(reversed(node.named_children))
+
+
+def _children(node: Any) -> list[Any]:
+    """Return arguments or fields without intervening comments."""
+    return [c for c in node.named_children if c.type != "comment"] if node else []
+
+
+def _literal(node: Any) -> str | None:
+    """Accept only plain, statically known string literals."""
+    if node and node.type == "string" and not node.has_error and b"\\" not in node.text:
+        return node.text[1:-1].decode()
     return None
 
 
-def _mask_zig_comments(content: str) -> str:
-    """Blank ``//`` and ``/* */`` comments while preserving string literals."""
-    out = list(content)
-    length = len(content)
-    idx = 0
-    while idx < length:
-        ch = content[idx]
-        if ch in ('"', "'"):
-            idx = _skip_quoted(content, idx, ch)
-            continue
-        end = _comment_end(content, idx) if ch in ("/", "\\") else None
-        if end is not None:
-            _blank_range(out, idx, end)
-            idx = end
-            continue
-        idx += 1
-    return "".join(out)
+def _text(node: Any) -> str:
+    """Read a name or selector from a syntax node."""
+    return node.text.decode() if node else ""
 
 
-def _parse_build_zig_modules(root: Path) -> dict[str, str]:
+def _fields(node: Any) -> dict[str, Any]:
+    """Keep nested module options separate from their enclosing initializer."""
+    items = next((c for c in _children(node) if c.type == "initializer_list"), None)
+    return {
+        _text(c.child_by_field_name("left")): c.child_by_field_name("right")
+        for c in _children(items)
+        if c.type == "assignment_expression"
+    }
+
+
+def _callee(node: Any) -> str:
+    """Read a call's function or method expression."""
+    return _text(node.child_by_field_name("function")) if node else ""
+
+
+def _args(node: Any) -> list[Any]:
+    """Return positional call arguments."""
+    return _children(node.child_by_field_name("arguments"))
+
+
+def _root_path(call: Any) -> str | None:
+    """Only literal repository paths identify source modules, never generated files."""
+    if _callee(call) not in {"b.createModule", "b.addModule"}:
+        return None
+    args = _args(call)
+    root = _fields(args[-1]).get(".root_source_file") if args else None
+    if _callee(root) in {"b.path", ".path"}:
+        args = _args(root)
+        path = _literal(args[0]) if len(args) == 1 else None
+    else:
+        path = _literal(_fields(root).get(".cwd_relative"))
+    return rel_join("", path) if path else None
+
+
+class _ModuleMap(dict[str, str]):
+    """Module bindings with an unambiguous fallback for unreachable files."""
+
+    def __init__(self, build_tree: Any = None) -> None:
+        super().__init__()
+        self.build_tree = build_tree
+        self.local: dict[str, dict[str, str | None]] = defaultdict(dict)
+        self.ambiguous: set[str] = set()
+
+    def bind(self, owner: str | None, name: str | None, target: str | None) -> None:
+        """Conflicts and unresolved local overrides must never pick a winner."""
+        if not name:
+            return
+        if owner:
+            local = self.local[owner]
+            local[name] = target if local.get(name, target) == target else None
+        if target is None or self.get(name, target) != target:
+            self.ambiguous.add(name)
+            self.pop(name, None)
+        elif name not in self.ambiguous:
+            self[name] = target
+
+    def propagate(self, imports: dict[str, list[tuple[str, int]]]) -> None:
+        """Follow relative imports within each module, stopping at other roots."""
+        roots = self.local.keys() & imports.keys()
+        for root in roots:
+            bindings = self.local[root]
+            pending = [root]
+            seen: set[str] = set()
+            while pending:
+                source = pending.pop()
+                if source in seen:
+                    continue
+                seen.add(source)
+                pending.extend(
+                    target
+                    for target, _ in imports[source]
+                    if target in imports and target not in roots
+                )
+                if source == root:
+                    continue
+                # Shared sources may only use bindings all their roots agree on.
+                previous = self.local.get(source)
+                self.local[source] = (
+                    bindings
+                    if previous is None
+                    else {
+                        name: path
+                        for name, path in previous.items()
+                        if path is not None and bindings.get(name) == path
+                    }
+                )
+
+
+def _ancestor(node: Any, kind: str) -> Any:
+    """Find the nearest enclosing scope of the given kind."""
+    while node and node.type != kind:
+        node = node.parent
+    return node
+
+
+class _Build:
+    """Index constant bindings and simple module factories without running Zig."""
+
+    def __init__(self, root: Any) -> None:
+        self.root = root
+        self.variables: dict[tuple[Any, str], Any] = {}
+        self.returns: dict[str, Any] = {}
+        self.calls: list[Any] = []
+        self.functions: dict[str, Any] = {}
+        for node in _nodes(root):
+            if node.type == "variable_declaration":
+                self._variable(node)
+            elif node.type == "function_declaration":
+                self.functions[_text(node.child_by_field_name("name"))] = node
+            elif node.type == "return_expression":
+                fn = _ancestor(node, "function_declaration")
+                if fn:
+                    name = _text(fn.child_by_field_name("name"))
+                    self.returns[name] = (
+                        None if name in self.returns else node.named_child(0)
+                    )
+            elif node.type == "call_expression":
+                self.calls.append(node)
+        self._parameters()
+
+    def _variable(self, node: Any) -> None:
+        """Index constants in their lexical block."""
+        parts = _children(node)
+        if len(parts) < 2 or not any(c.type == "const" for c in node.children):
+            return
+        self.variables[node.parent, _text(parts[0])] = parts[-1]
+
+    def _parameters(self) -> None:
+        """Follow forwarded dependency structs only for agreeing call sites."""
+        actuals: dict[tuple[Any, str], set[Any]] = defaultdict(set)
+        for call in self.calls:
+            fn = self.functions.get(_callee(call))
+            if not fn:
+                continue
+            params = next((n for n in _children(fn) if n.type == "parameters"), None)
+            for param, arg in zip(_children(params), _args(call)):
+                name = _text(param.child_by_field_name("name"))
+                actuals[fn, name].add(
+                    self._lookup(arg) if arg.type == "identifier" else arg
+                )
+        for key, values in actuals.items():
+            self.variables[key] = values.pop() if len(values) == 1 else None
+
+    def _lookup(self, node: Any) -> Any:
+        """Resolve a local identifier without conflating names from other functions."""
+        name = _text(node)
+        scope = node.parent
+        while scope:
+            if (scope, name) in self.variables:
+                return self.variables[scope, name]
+            scope = scope.parent
+        return None
+
+    def resolve(self, node: Any) -> Any:
+        """Follow identifiers, struct fields and single-return helpers."""
+        fields: list[str] = []
+        seen: set[Any] = set()
+        while node and node not in seen:
+            seen.add(node)
+            if node.type == "identifier":
+                node = self._lookup(node)
+            elif node.type == "field_expression":
+                fields.append("." + _text(node.child_by_field_name("member")))
+                node = node.child_by_field_name("object")
+            elif (
+                node.type == "index_expression"
+                and _text(node.child_by_field_name("index")) == "0.."
+            ):
+                node = node.child_by_field_name("object")
+            elif node.type == "try_expression":
+                node = node.named_child(0)
+            elif _callee(node) in self.returns:
+                node = self.returns[_callee(node)]
+            elif fields:
+                node = _fields(node).get(fields.pop())
+            else:
+                return node
+        return None
+
+    def _imports(self, table: Any) -> Iterator[tuple[str | None, str | None]]:
+        """Unpack literal import tables, including named arrays and concatenations."""
+        pending = [table]
+        seen: set[Any] = set()
+        while pending:
+            node = self.resolve(pending.pop())
+            if not node or node in seen:
+                continue
+            seen.add(node)
+            fields = _fields(node)
+            if ".module" in fields:
+                yield (
+                    _literal(fields.get(".name")),
+                    _root_path(self.resolve(fields[".module"])),
+                )
+            elif node.type in {
+                "unary_expression",
+                "binary_expression",
+                "initializer_list",
+            }:
+                pending.extend(_children(node))
+            else:
+                pending.extend(
+                    c for c in _children(node) if c.type == "initializer_list"
+                )
+
+    def modules(self) -> _ModuleMap:
+        """Index published names and imports local to each known module root."""
+        modules = _ModuleMap(self.root)
+        for call in self.calls:
+            func, args = _callee(call), _args(call)
+            if func.endswith(".addImport") and len(args) == 2:
+                receiver = call.child_by_field_name("function").child_by_field_name(
+                    "object"
+                )
+                owner = _root_path(self.resolve(receiver))
+                if owner:
+                    modules.bind(
+                        owner, _literal(args[0]), _root_path(self.resolve(args[1]))
+                    )
+            elif func in {"b.createModule", "b.addModule"} and args:
+                owner = _root_path(call)
+                if func == "b.addModule":
+                    modules.bind(None, _literal(args[0]), owner)
+                if not owner:
+                    continue
+                modules.local.setdefault(owner, {})
+                for name, target in self._imports(_fields(args[-1]).get(".imports")):
+                    modules.bind(owner, name, target)
+        return modules
+
+
+def _parse_build_zig_modules(root: Path) -> _ModuleMap:
     """Extract custom module name to normalized root source file mappings."""
     build_zig = root / "build.zig"
     root_resolved = root.resolve()
@@ -82,262 +318,93 @@ def _parse_build_zig_modules(root: Path) -> dict[str, str]:
         if not build_zig.is_file() or not build_zig.resolve().is_relative_to(
             root_resolved
         ):
-            return {}
+            return _ModuleMap()
     except OSError:
-        return {}
+        return _ModuleMap()
     try:
         raw = build_zig.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return {}
-    content = _mask_zig_comments(raw)
-    matches = list(ADD_MODULE_RE.finditer(content))
-    modules: dict[str, str] = {}
-    for index, match in enumerate(matches):
-        next_start = (
-            matches[index + 1].start() if index + 1 < len(matches) else len(content)
-        )
-        end = _module_window_end(content, match.end(), next_start)
-        source_match = ROOT_SOURCE_RE.search(content, match.end(), end)
-        if source_match is None:
+        return _ModuleMap()
+    return _Build(_parse(raw)).modules()
+
+
+def _static_imports(
+    source: str, tree: Any, include_tests: bool
+) -> list[tuple[str, int]]:
+    """Normalize relative file paths and retain module names and line numbers."""
+    imports: list[tuple[str, int]] = []
+    for node in _nodes(tree, skip_tests=not include_tests):
+        if node.type != "builtin_function" or node.named_child(0).text != b"@import":
             continue
-        raw_path = source_match.group(1) or source_match.group(2)
-        normalized = posixpath.normpath(raw_path.replace("\\", "/"))
-        modules[match.group(1)] = normalized
-    return modules
-
-
-def _module_window_end(content: str, start: int, next_start: int) -> int:
-    """Bound the text window searched for one addModule root_source_file."""
-    end = min(len(content), next_start)
-    semicolon = content.find(";", start, end)
-    return semicolon if semicolon != -1 else end
-
-
-def _skip_quoted(content: str, idx: int, quote: str) -> int:
-    """Return index immediately after a single- or double-quoted Zig literal."""
-    length = len(content)
-    idx += 1
-    while idx < length:
-        ch = content[idx]
-        if ch == "\\":
-            idx += 2
-            continue
-        if ch == quote:
-            return idx + 1
-        idx += 1
-    return length
-
-
-def _skip_to_line_end(content: str, idx: int) -> int:
-    """Return index immediately after the current physical line."""
-    newline = content.find("\n", idx)
-    return len(content) if newline == -1 else newline + 1
-
-
-def _skip_zig_token(content: str, idx: int) -> int:
-    """Return the end index if a Zig comment or string/char literal starts at idx."""
-    ch = content[idx]
-    if ch in ('"', "'"):
-        return _skip_quoted(content, idx, ch)
-    if idx + 1 >= len(content):
-        return idx
-    if ch == content[idx + 1] and ch in ("/", "\\"):
-        return _skip_to_line_end(content, idx)
-    return idx
-
-
-def _find_block_end(content: str, open_idx: int) -> int:
-    """Return exclusive end index of the brace block starting at open_idx."""
-    length = len(content)
-    depth = 1
-    idx = open_idx + 1
-    while idx < length and depth > 0:
-        next_idx = _skip_zig_token(content, idx)
-        if next_idx > idx:
-            idx = next_idx
-            continue
-        ch = content[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        idx += 1
-    return idx
-
-
-def _blank_keeping_newlines(segment: str) -> str:
-    """Replace non-newline characters in a stripped test block with spaces."""
-    return "".join("\n" if ch == "\n" else " " for ch in segment)
-
-
-def _skip_ws_and_comments(content: str, pos: int) -> int:
-    """Advance past whitespace, line comments, and block comments."""
-    length = len(content)
-    while pos < length:
-        if content[pos].isspace():
-            pos += 1
-            continue
-        if content.startswith("//", pos):
-            pos = _skip_to_line_end(content, pos)
-            continue
-        if content.startswith("/*", pos):
-            end = content.find("*/", pos + 2)
-            pos = length if end == -1 else end + 2
-            continue
-        break
-    return pos
-
-
-def _match_test_open_brace(content: str, idx: int) -> int | None:
-    """Return index of `{` for a `test ... {` keyword at idx, skipping comments."""
-    length = len(content)
-    pos = _skip_ws_and_comments(content, idx + 4)
-    if pos < length and content[pos] == '"':
-        pos = _skip_quoted(content, pos, '"')
-        pos = _skip_ws_and_comments(content, pos)
-    elif pos < length and (content[pos].isalpha() or content[pos] == "_"):
-        pos += 1
-        while pos < length and (content[pos].isalnum() or content[pos] == "_"):
-            pos += 1
-        pos = _skip_ws_and_comments(content, pos)
-    return pos if pos < length and content[pos] == "{" else None
-
-
-def _strip_test_blocks(content: str) -> str:
-    """Blank out Zig test blocks while preserving offsets and line numbers."""
-    parts: list[str] = []
-    length = len(content)
-    cursor = 0
-    idx = 0
-    while idx < length:
-        next_idx = _skip_zig_token(content, idx)
-        if next_idx > idx:
-            idx = next_idx
-            continue
-        after = content[idx + 4] if idx + 4 < length else ""
-        open_idx = (
-            _match_test_open_brace(content, idx)
-            if content.startswith("test", idx)
-            and (
-                idx == 0 or not (content[idx - 1].isalnum() or content[idx - 1] in "_.")
-            )
-            and not (after.isalnum() or after in "_.")
-            else None
-        )
-        if open_idx is None:
-            idx += 1
-            continue
-        end = _find_block_end(content, open_idx)
-        parts.append(content[cursor:idx])
-        parts.append(_blank_keeping_newlines(content[idx:end]))
-        cursor = end
-        idx = end
-    if not parts:
-        return content
-    parts.append(content[cursor:])
-    return "".join(parts)
-
-
-def _resolve_zig_path(source: str, specifier: str, known: set[str]) -> str | None:
-    """Resolve a Zig import path against the file directory or its ancestors."""
-    directory = posixpath.dirname(source)
-    if specifier.startswith("."):
-        candidate = rel_join(directory, specifier)
-        return candidate if candidate in known else None
-    while True:
-        candidate = rel_join(directory, specifier)
-        if candidate in known:
-            return candidate
-        if not directory:
-            return None
-        directory = posixpath.dirname(directory)
-
-
-def _resolve_specifier(source: str, specifier: str, context: _ZigContext) -> str | None:
-    """Resolve one @import specifier via relative paths or build.zig modules."""
-    if specifier.endswith(".zig"):
-        return _resolve_zig_path(source, specifier, context.known)
-    mapped = context.module_map.get(specifier)
-    if mapped is not None:
-        return mapped if mapped in context.known else None
-    return _resolve_zig_path(source, specifier, context.known)
-
-
-def _extract_zig_imports(content: str) -> list[str]:
-    """Extract @import specifiers while skipping comments and string literals."""
-    imports: list[str] = []
-    length = len(content)
-    idx = 0
-    while idx < length:
-        if content[idx] == "@":
-            match = ZIG_IMPORT_RE.match(content, idx)
-            if match is not None:
-                imports.append(match.group(1))
-                idx = match.end()
-                continue
-        next_idx = _skip_zig_token(content, idx)
-        idx = next_idx if next_idx > idx else idx + 1
+        args = _children(node.named_children[-1])
+        specifier = _literal(args[0]) if len(args) == 1 else None
+        if specifier and specifier.endswith(".zig"):
+            specifier = rel_join(posixpath.dirname(source), specifier)
+        if specifier:
+            imports.append((specifier, node.start_point[0] + 1))
     return imports
 
 
-def _file_targets(source: str, content: str, context: _ZigContext) -> list[str]:
-    """Extract resolved target files imported by one Zig source file."""
-    scanned = content if context.include_tests else _strip_test_blocks(content)
-    targets: list[str] = []
-    for specifier in _extract_zig_imports(scanned):
-        target = _resolve_specifier(source, specifier, context)
-        if target is not None:
-            targets.append(target)
-    return targets
+def _targets(
+    source: str, imports: list[tuple[str, int]], ctx: _ZigContext
+) -> Iterator[tuple[str, int]]:
+    """Resolve names only after the source's module scope is known."""
+    modules = ctx.module_map
+    bindings = (
+        modules.local.get(source, modules)
+        if isinstance(modules, _ModuleMap)
+        else modules
+    )
+    for name, line in imports:
+        target = name if name.endswith(".zig") else bindings.get(name)
+        if target is not None and target in ctx.known:
+            yield target, line
+
+
+def resolved_imports(
+    source: str, content: str, ctx: _ZigContext
+) -> list[tuple[str, int]]:
+    """Resolve literal imports in source order, keeping their one-based lines."""
+    imports = _static_imports(source, _parse(content), ctx.include_tests)
+    return list(_targets(source, imports, ctx))
+
+
+def import_edges(
+    root: Path,
+    known: set[str],
+    read_text: Callable[[str], str],
+    include_tests: Callable[[str], bool],
+) -> Iterator[FileEdge]:
+    """Parse once per file, then propagate module scopes before resolving names."""
+    modules = _parse_build_zig_modules(root)
+    imports = {}
+    for source in sorted(known):
+        tree = modules.build_tree if source == "build.zig" else None
+        if tree is None:
+            tree = _parse(read_text(source))
+        imports[source] = _static_imports(source, tree, include_tests(source))
+    modules.propagate(imports)
+    ctx = _ZigContext(known, modules)
+    for source, entries in imports.items():
+        for target, line in _targets(source, entries, ctx):
+            yield FileEdge(source, target, line)
 
 
 def _record_edge(
-    pair: tuple[str, str],
+    pair: FileEdge,
     pkg_adj: dict[str, set[str]],
-    pair_examples: dict[tuple[str, str], list[tuple[str, str]]],
+    pair_examples: dict[tuple[str, str], list[FileEdge]],
 ) -> None:
     """Record one cross-package file dependency and keep sample file pairs."""
-    src_file, dst_file = pair
-    src_pkg = package_dir(src_file, is_python=False, py_init_dirs=set())
-    dst_pkg = package_dir(dst_file, is_python=False, py_init_dirs=set())
+    src_pkg = package_dir(pair.source, is_python=False, py_init_dirs=set())
+    dst_pkg = package_dir(pair.target, is_python=False, py_init_dirs=set())
     if src_pkg == dst_pkg:
         return
     edge = (src_pkg, dst_pkg)
     pkg_adj.setdefault(src_pkg, set()).add(dst_pkg)
     examples = pair_examples.setdefault(edge, [])
-    if pair not in examples and len(examples) < MAX_PAIR_EXAMPLES:
+    if len(examples) < MAX_PAIR_EXAMPLES and all(p[:2] != pair[:2] for p in examples):
         examples.append(pair)
-
-
-def _build_package_graph(
-    files: list[str],
-    read_text: Callable[[str], str],
-    context: _ZigContext,
-) -> tuple[
-    dict[str, set[str]],
-    dict[str, list[str]],
-    dict[tuple[str, str], list[tuple[str, str]]],
-]:
-    """Build package adjacency, package file lists, and representative pairs."""
-    pkg_files: dict[str, list[str]] = {}
-    pkg_adj: dict[str, set[str]] = {}
-    pair_examples: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    for src_file in sorted(files):
-        pkg = package_dir(src_file, is_python=False, py_init_dirs=set())
-        pkg_files.setdefault(pkg, []).append(src_file)
-        for dst_file in _file_targets(src_file, read_text(src_file), context):
-            _record_edge((src_file, dst_file), pkg_adj, pair_examples)
-    return pkg_adj, pkg_files, pair_examples
-
-
-def _make_builder(context: _ZigContext) -> Callable:
-    """Return a graph builder closure bound to a Zig context."""
-
-    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
-        """Build Zig package adjacency, file map, and sample pairs."""
-        return _build_package_graph(files, read_text, context)
-
-    return graph_builder
 
 
 def find_package_cycles(
@@ -346,12 +413,22 @@ def find_package_cycles(
     """Find Zig package-level cross-reference cycles."""
     limits = query.limits
     assert isinstance(limits, ZigPackageCycleLimits)
-    context = _ZigContext(
-        known=set(query.files),
-        module_map=_parse_build_zig_modules(query.root),
-        include_tests=limits.include_zig_tests,
-    )
-    return package_cycle_blockers("zig-package-cycle", query, _make_builder(context))
+
+    def graph_builder(files: list[str], read_text: Callable[[str], str]) -> GraphParts:
+        """Build package adjacency and representative pairs from scoped imports."""
+        pkg_files: dict[str, list[str]] = {}
+        pkg_adj: dict[str, set[str]] = {}
+        pair_examples: dict[tuple[str, str], list[FileEdge]] = {}
+        for source in sorted(files):
+            pkg = package_dir(source, is_python=False, py_init_dirs=set())
+            pkg_files.setdefault(pkg, []).append(source)
+        for edge in import_edges(
+            query.root, set(files), read_text, lambda _: limits.include_zig_tests
+        ):
+            _record_edge(edge, pkg_adj, pair_examples)
+        return pkg_adj, pkg_files, pair_examples
+
+    return package_cycle_blockers("zig-package-cycle", query, graph_builder)
 
 
-__all__ = ["find_package_cycles"]
+__all__ = ["find_package_cycles", "import_edges", "resolved_imports"]
