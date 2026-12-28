@@ -257,6 +257,16 @@ def test_report_exit_codes_order_and_json_contract() -> None:
     assert exit_code(incomplete) == 4
 
 
+def test_render_human_escapes_line_breaks_only_in_blocker_path() -> None:
+    path = "目录\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029/é.py"
+    blocker = Blocker("size", "first\nsecond", path=path, line=2, column=3)
+    report = build_report("check", "/repo", {"size": Result(blockers=[blocker])})
+
+    escaped = r"目录\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029/é.py"
+    assert f"[blocker] size {escaped}:2:3: first\nsecond" in render_human(report)
+    assert json.loads(report.to_json())["blockers"]["size"][0]["path"] == path
+
+
 def test_cli_exit_four_on_runtime_git_or_output_error(
     tmp_path: Path, monkeypatch
 ) -> None:
