@@ -11,13 +11,14 @@ from pathlib import Path
 import pytest
 
 from code_health.cli import main, parse_args
-from code_health.core.errors import GitError
 from code_health.core.report import Report, build_report, exit_code, render_human
+from code_health.errors import GitError
 from code_health.rules import Blocker, Coverage, Result
 
 from ..support import (
     blocker_rule_source,
     isolated_loader_state,
+    write_replacing_rule,
     write_rule_package,
     write_rules_root,
     write_sentinel_init,
@@ -130,6 +131,42 @@ def test_list_missing_rule_and_unrelated_env_package_exit_two(
     assert not sentinel.exists()
 
 
+@pytest.mark.parametrize(
+    ("command", "configured"),
+    [
+        (["list"], "old-rule"),
+        (["check"], "old-rule"),
+        (["check", "old-rule"], "new-rule"),
+        (["old-rule"], "new-rule"),
+    ],
+)
+def test_replaced_rule_exits_two_without_importing(
+    tmp_path: Path, capsys, command: list[str], configured: str
+) -> None:
+    sentinel = tmp_path / "imported.txt"
+    rule_dir = write_replacing_rule(tmp_path, "new-rule", replaces="old-rule")
+    write_sentinel_init(rule_dir, sentinel)
+    (tmp_path / ".code-health.toml").write_text(f"[{configured}]\n")
+
+    assert main([*command, str(tmp_path), "--allow-rules"]) == 2
+    assert "old-rule (replaced by new-rule)" in capsys.readouterr().err
+    assert not sentinel.exists()
+
+
+def test_deployed_rule_takes_priority_over_replacement_hint(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setenv("CODE_HEALTH_SERIAL", "1")
+    write_replacing_rule(tmp_path, "new-rule", replaces="old-rule")
+    write_rule_package(tmp_path, "old-rule", blocker_rule_source("original"))
+    (tmp_path / ".code-health.toml").write_text("[old-rule]\n")
+
+    assert main(["list", str(tmp_path)]) == 0
+    assert "old-rule (configured)" in capsys.readouterr().out
+    assert main(["check", "old-rule", str(tmp_path), "--allow-rules"]) == 1
+    assert "original" in capsys.readouterr().out
+
+
 def test_incompatible_manifest_and_missing_rule_py_exit_two(
     tmp_path: Path, capsys
 ) -> None:
@@ -218,6 +255,16 @@ def test_report_exit_codes_order_and_json_contract() -> None:
     )
     assert incomplete.status == "incomplete"
     assert exit_code(incomplete) == 4
+
+
+def test_render_human_escapes_line_breaks_only_in_blocker_path() -> None:
+    path = "目录\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029/é.py"
+    blocker = Blocker("size", "first\nsecond", path=path, line=2, column=3)
+    report = build_report("check", "/repo", {"size": Result(blockers=[blocker])})
+
+    escaped = r"目录\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029/é.py"
+    assert f"[blocker] size {escaped}:2:3: first\nsecond" in render_human(report)
+    assert json.loads(report.to_json())["blockers"]["size"][0]["path"] == path
 
 
 def test_cli_exit_four_on_runtime_git_or_output_error(

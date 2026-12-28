@@ -11,6 +11,10 @@ from code_health.core.models import Blocker, Result
 
 ReportStatus = Literal["clean", "failed", "incomplete"]
 
+_LINE_BREAK_ESCAPES = {
+    ord(char): repr(char)[1:-1] for char in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+}
+
 
 @dataclass(slots=True)
 class Report:
@@ -57,7 +61,7 @@ def _format_location(blocker: Blocker) -> str:
     """Format optional path, line, column, and unit for human output."""
     if blocker.path is None:
         return f" {blocker.unit}" if blocker.unit else ""
-    location = blocker.path
+    location = blocker.path.translate(_LINE_BREAK_ESCAPES)
     if blocker.line is not None:
         location = f"{location}:{blocker.line}"
         if blocker.column is not None:

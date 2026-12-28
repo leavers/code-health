@@ -26,12 +26,13 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 │   └── rules.md          # rule SDK, deployment and migration
 ├── .code-health/rules/   # ignored local rule package or CI snapshot
 ├── src/code_health/
-│   ├── core/             # config parsing, scan context, errors, models, reporting
+│   ├── core/             # config parsing, scan context, models, reporting
 │   ├── loader/           # manifest discovery and authorized imports
 │   ├── paths/            # Git, pathspec fallback, and segment helpers
 │   ├── rules/            # public typed rule SDK
 │   ├── scheduler/        # recursive task dispatch and ordered reduction
 │   ├── cli.py            # CLI argument parsing and entry point
+│   ├── errors.py         # shared exceptions with CLI exit semantics
 │   └── preflight.py      # selection and authorization
 ├── tests/                # engine suite grouped by core/, loader/, scheduler/
 ├── .gitignore
@@ -51,7 +52,7 @@ This repository uses a tree of `AGENTS.md` files. Read this file first, then the
 
 - Python version is pinned to `>=3.15, <3.16` (see `.python-version` and `pyproject.toml`).
 - Keep concrete algorithms, settings, dependencies and tests in the external rules package. See [the rule guide](docs/rules.md).
-- Preserve CLI exit code semantics defined in `src/code_health/core/errors.py` and `src/code_health/cli.py`:
+- Preserve CLI exit code semantics defined in `src/code_health/errors.py` and `src/code_health/cli.py`:
   - `0`: complete with 0 blockers
   - `1`: complete with 1 or more blockers
   - `2`: usage, configuration, authorization, or rule preflight error

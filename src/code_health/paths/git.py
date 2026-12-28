@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from code_health.core.errors import GitError
+from code_health.errors import GitError
 
 GitMode = Literal["disabled", "git", "no-git", "git-missing"]
 GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")

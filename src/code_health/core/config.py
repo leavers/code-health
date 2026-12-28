@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
-from code_health.core.errors import ConfigError
+from code_health.errors import ConfigError
 
 CONFIG_FILENAME = ".code-health.toml"
 LEGACY_CONFIG_FILENAME = "code-health.toml"

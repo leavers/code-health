@@ -8,11 +8,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from code_health.core.errors import ConfigError, ExecutionError, UsageError
+from code_health.errors import ConfigError, ExecutionError, UsageError
 from code_health.loader.manifest import (
     RULES_PACKAGE,
     Manifest,
     discover_manifests,
+    missing_rule_label,
 )
 from code_health.rules.task import Task
 
@@ -146,7 +147,7 @@ def load_rules(repo: Path, names: tuple[str, ...]) -> dict[str, type[Task[Any]]]
     manifests = discover(repo)
     for name in ordered:
         if name not in manifests:
-            raise UsageError(f"unknown rule {name}")
+            raise UsageError(f"unknown rule {missing_rule_label(name, manifests)}")
         if not (manifests[name].path / "rule.py").is_file():
             raise ConfigError(f"rule {name} is missing rule.py")
 

@@ -18,8 +18,8 @@ from typing import Any
 from flexexecutor import BrokenProcessPool, ProcessPoolExecutor
 
 from code_health.core.context import ScanContext
-from code_health.core.errors import ExecutionError
 from code_health.core.models import Result
+from code_health.errors import ExecutionError
 from code_health.rules.context import Context
 from code_health.rules.task import Task
 from code_health.scheduler.state import Node, SchedulerState, TaskOutcome

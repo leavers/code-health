@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pathspec import PathSpec
 
-from code_health.core.errors import GitError
+from code_health.errors import GitError
 
 
 def matches_patterns(path: str, patterns: list[str]) -> bool:

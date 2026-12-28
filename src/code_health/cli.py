@@ -21,9 +21,10 @@ from code_health.core.config import (
     names_from_documents,
 )
 from code_health.core.context import ScanContext, load_scan_context
-from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
 from code_health.core.report import build_report, exit_code, render_human
+from code_health.errors import ConfigError, ExecutionError, GitError, UsageError
 from code_health.loader import Manifest, discover, load_rules
+from code_health.loader.manifest import missing_rule_label
 from code_health.preflight import PreflightRequest, run_preflight
 from code_health.rules import Context, Result, Task
 from code_health.scheduler import run_tasks
@@ -190,7 +191,11 @@ def _print_list(manifests: dict[str, Manifest], configured: tuple[str, ...]) -> 
     for name, manifest in manifests.items():
         state = "configured" if name in configured_set else "unconfigured"
         sys.stdout.write(f"  {name} ({state}): {manifest.description}\n")
-    missing = [name for name in configured if name not in manifests]
+    missing = [
+        missing_rule_label(name, manifests)
+        for name in configured
+        if name not in manifests
+    ]
     if missing:
         for name in missing:
             sys.stdout.write(f"  {name} (missing): rule manifest not found\n")

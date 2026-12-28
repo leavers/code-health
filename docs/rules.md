@@ -20,6 +20,8 @@ api-version = 1
 description = "Find empty Python files"
 ```
 
+When renaming a rule, add the optional field `replaces = "old-name"` to the new `rule.toml`. It accepts one valid, non-reserved rule ID different from the new ID. Only one manifest may claim a given former ID. If that ID is absent, `check` and the single-rule command reject requests for it. Both `check` and `list` reject configuration sections using it, including nested sections. These errors name the replacement and exit 2 before importing any rules. The engine never redirects the old name. If the original manifest is still deployed, its ID selects the original rule.
+
 In `empty_file/rule.py` define an importable, no-argument `Rule` subclass. Keep rule imports within `code_health.rules` and your rule package. The engine distribution includes `py.typed`.
 
 ```python
@@ -54,17 +56,49 @@ includes = ["**/*.py"]
 
 `code-health list` reads metadata without importing plugins. Review the deployed Python package before running `code-health check --allow-rules`. This grants the rules the same permissions as the invoking user. A repository setting cannot grant that permission. If every rule is explicitly disabled, the CLI checks manifests and common settings without asking for permission or importing code. Use `code-health check empty-file --allow-rules` to run one declared rule. The former `[custom-checks]` command protocol has been removed. Convert checks to `Task` classes and declare every desired section, including checks that previously ran by default.
 
-## Migrating path filters and package checks
+## Migrating path filters
 
 `experiments/` is no longer excluded by default. To skip only the top-level directory, add `/experiments/` to the root `.gitignore`. To skip directories with that name at any depth, use `experiments/`. In a Git worktree the default scan uses `git check-ignore --no-index`, so ignore patterns also apply to tracked files. For example, `*.pdf` followed by `!*.pdf/` on a separate line keeps directories named `*.pdf` visible while ignoring PDF files inside them.
 
 To exclude these directories even with `--no-gitignore`, add `experiments/` to `[common].excludes`. An explicit root `excludes` list replaces the common defaults.
 
-The shared `dependency-direction` rule now checks package cycles whenever it runs. Remove `package-cycles` from its Python, TypeScript and Zig tables, even if it was set to `false`. Keep any explicit `allow-cycles` exemptions. Each package cycle is matched separately. The reported file and line identify the first import in the displayed chain. The text report also groups reported package cycles by strongly connected component. JSON keeps the individual findings for automation.
+## Migrating to `dependency-cycles`
 
-For Zig, a package corresponds to a directory. Two files in the same directory can be separate compilation modules and still belong to one package. The scanner reads literal `build.zig` bindings without running the build. Files inherit bindings along relative imports from their module root. For a file shared by several roots, the scanner keeps only bindings that all those roots resolve to the same target. For files unreachable from known roots, it uses globally unambiguous names. Ambiguous bindings, generated sources and computed names can leave gaps in the graph. For Python, set `dependency-direction.python.import-roots = ["tests"]` for a project-specific search path. The rule also reads pytest's `pythonpath` in the root `pyproject.toml`.
+This is a breaking change to the shared rules. Upgrade the engine before deploying the new manifest, since older engines reject `replaces`. Replace the old deployment and update the project together.
 
-File cycles retain the previous grouping. Each strongly connected component produces one closed chain. A top-level `dependency-direction.ignore-cycles` substring matching that chain or the legacy sorted list suppresses the entire file component, including other loops through its members. It does not suppress package cycles. Leave it empty for a complete audit. Zig imports inside test blocks are opt-in through `dependency-direction.zig.include-zig-tests`. Top-level imports in standalone test files are checked by default.
+1. Rename `[dependency-direction]` and its language tables to `[dependency-cycles]` and `[dependency-cycles.python]`, `[dependency-cycles.typescript]` or `[dependency-cycles.zig]`. Update CLI invocations and automation. The standalone `find_package_cycles` queries have been removed. To consume findings, run `code-health check dependency-cycles --allow-rules --format json` and look for `dependency-cycle` blockers.
+2. Delete `ignore-cycles` and `package-cycles` everywhere, even when empty or `false`. Keep `includes`, `excludes`, `python.import-roots`, `typescript.tsconfig` and `zig.include-zig-tests` as needed.
+3. Run once without exemptions. Review prior `allow-cycles` entries against the new reports and add back only the exact cycles you intend to allow.
+
+### Reading a cycle
+
+The rule checks Python, TypeScript with JavaScript, and Zig separately. Each resolved import between distinct files contributes one edge at their nearest common ancestor directory. Its endpoints are the two immediate children containing those files. Either endpoint can be a file or a directory. Physical directories determine grouping, regardless of `__init__.py`. The repository root appears as `./`.
+
+```text
+zig scope src/ cycle: main.zig -> sub/ -> main.zig (files: src/main.zig:1 -> src/sub/a.zig, src/sub/b.zig:2 -> src/main.zig)
+```
+
+Here two different files in `sub/` participate in the cycle with `main.zig`. The blocker points to the first import and lists one real import per step. At each level the rule reports each distinct set of nodes forming a simple cycle once, ordered by length and then sorted node paths. Notes summarize the reported cycles by strongly connected component.
+
+### Allowing an exact cycle
+
+Use `allow-cycles` under `[dependency-cycles]` for all languages or under a language table for that language alone. Each entry lists at least two distinct sibling paths in any order. Use paths relative to the declaring `.code-health.toml`, without trailing slashes or a repeated closing node. Nested settings inherit parent exemptions and add their own within the subtree. The rule converts entries to repository-relative paths before matching.
+
+```toml
+[dependency-cycles]
+allow-cycles = [["src/api", "src/storage"]]
+
+[dependency-cycles.zig]
+allow-cycles = [["src/main.zig", "src/sub"]]
+```
+
+The Zig entry allows the example above. A cycle through `main.zig`, `sub/` and a third sibling still produces a finding, as does a cycle inside `sub/`. In `src/.code-health.toml` the equivalent Zig entry is `allow-cycles = [["main.zig", "sub"]]`.
+
+### Resolver settings
+
+For Python, set `dependency-cycles.python.import-roots = ["tests"]` for a project-specific search path. The rule also reads pytest's `pythonpath` in the root `pyproject.toml`. Use `dependency-cycles.typescript.tsconfig` to select the TypeScript configuration.
+
+Zig imports inside test blocks are opt-in through `dependency-cycles.zig.include-zig-tests`. Top-level imports in standalone test files are checked by default. The scanner reads literal `build.zig` bindings without running the build. Files inherit bindings along relative imports from their module root. For a file shared by several roots, the scanner keeps only bindings that all those roots resolve to the same target. For files unreachable from known roots, it uses globally unambiguous names. Ambiguous bindings, generated sources and computed names can leave gaps in the graph.
 
 ## Configuration and execution
 

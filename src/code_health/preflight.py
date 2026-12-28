@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from code_health.core.errors import ConfigError, UsageError
-from code_health.loader import Manifest
+from code_health.errors import ConfigError, UsageError
+from code_health.loader.manifest import Manifest, missing_rule_label
 from code_health.paths.git import GitEnvironment as GitEnvironment
 from code_health.paths.git import detect_git_environment as detect_git_environment
 
@@ -36,16 +36,12 @@ def resolve_selected_rules(
 ) -> tuple[str, ...]:
     """Validate requested and configured rule names against discovered manifests."""
     configured_set = set(configured)
-    for name in requested:
+    for name in (*requested, *configured):
         if name not in manifests:
-            raise UsageError(f"unknown rule {name}")
+            raise UsageError(f"unknown rule {missing_rule_label(name, manifests)}")
 
     if not configured:
         raise ConfigError("no rules configured in .code-health.toml")
-
-    for name in configured:
-        if name not in manifests:
-            raise UsageError(f"unknown rule {name}")
 
     if not requested:
         return configured

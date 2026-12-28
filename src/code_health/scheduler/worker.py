@@ -9,8 +9,8 @@ from collections.abc import Callable
 from typing import Any
 
 from code_health.core.context import ScanContext
-from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
 from code_health.core.models import Result
+from code_health.errors import ConfigError, ExecutionError, GitError, UsageError
 from code_health.rules.context import Context
 from code_health.rules.task import Task
 from code_health.scheduler.state import TaskOutcome

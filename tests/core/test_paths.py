@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from code_health.core.errors import GitError
+from code_health.errors import GitError
 from code_health.paths.git import git_ignored_set
 from code_health.paths.ignore import matches_patterns, pathspec_ignored_set
 from code_health.paths.segments import normalize_segments

@@ -106,6 +106,14 @@ def write_rule_package(
     )
 
 
+def write_replacing_rule(repo: Path, rule_id: str, replaces: str) -> Path:
+    """Deploy a rule with a replacement hint for a former ID."""
+    rule_dir = write_rule_package(repo, rule_id)
+    with (rule_dir / "rule.toml").open("a", encoding="utf-8") as manifest:
+        manifest.write(f'replaces = "{replaces}"\n')
+    return rule_dir
+
+
 def write_sentinel_init(rule_dir: Path, sentinel: Path) -> None:
     """Write a rule __init__.py that records execution into sentinel."""
     rule_dir.joinpath("__init__.py").write_text(
