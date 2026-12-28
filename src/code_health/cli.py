@@ -6,39 +6,45 @@ import os
 import re
 import signal
 import sys
+from collections.abc import Callable
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from code_health.core.config import BUILTIN_CHECKS, Config, load_config
-from code_health.core.context import load_scan_context
-from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
-from code_health.core.report import (
-    CHECK_DESCRIPTIONS,
-    build_report,
-    exit_code,
-    render_human,
+from code_health.core.config import (
+    Config,
+    RawConfigDocument,
+    collect_config_documents,
+    disabled_rule_names,
+    load_config_from_documents,
+    names_from_documents,
 )
-from code_health.dimensions import run_dimensions
+from code_health.core.context import ScanContext, load_scan_context
+from code_health.core.errors import ConfigError, ExecutionError, GitError, UsageError
+from code_health.core.report import build_report, exit_code, render_human
+from code_health.loader import Manifest, discover, load_rules
 from code_health.preflight import PreflightRequest, run_preflight
+from code_health.rules import Context, Result, Task
+from code_health.scheduler import run_tasks
 
 HELP = """code-health — opinionated structural checks
 
 Usage:
   code-health [PATH]
-  code-health check [CHECK ...] [PATH]
+  code-health check [RULE ...] [PATH]
   code-health list [PATH]
-  code-health <check> [PATH]
+  code-health <rule> [PATH]
 
 Commands:
-  check                 run selected or all enabled checks (default)
-  list                  list built-in and configured custom checks
-  <check>               run one check by name
+  check                 run selected or all enabled configured rules (default)
+  list                  list discovered and configured rules without importing them
+  <rule>                run one configured rule by name
 
 Options:
   --no-gitignore         ignore .gitignore, info/exclude, and global ignore
-  --allow-custom-checks  allow executing [custom-checks.<name>] commands
-  --jobs N               maximum parallel checks
+  --allow-rules          allow importing and executing external rule packages
+  --jobs N               maximum parallel tasks
   --format json          print JSON instead of text
   --output FILE          write the report to a file
   -h, --help             show this help
@@ -46,10 +52,8 @@ Options:
 Exit codes:
   0  complete with 0 blockers
   1  complete with 1 or more blockers
-  2  usage, configuration, authorization, or enabled GTK tool preflight error
-  4  runtime, git, parse coverage, or custom-check execution error
-
-Built-in checks:
+  2  usage, configuration, authorization, or rule preflight error
+  4  runtime, git, parse coverage, or rule execution error
 """
 
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -67,7 +71,7 @@ class Options:
     format: str | None = None
     jobs: int | None = None
     no_gitignore: bool = False
-    allow_custom_checks: bool = False
+    allow_rules: bool = False
     help: bool = False
 
 
@@ -86,7 +90,7 @@ def _looks_like_path(token: str) -> bool:
 
 
 def _assign_positionals(options: Options, positionals: list[str]) -> None:
-    """Map positional arguments to command, check list, and path."""
+    """Map positional arguments to command, rule list, and path."""
     if not positionals:
         return
     first = positionals[0]
@@ -155,8 +159,8 @@ def parse_args(argv: list[str]) -> Options:
             options.no_gitignore = True
             index += 1
             continue
-        if arg == "--allow-custom-checks":
-            options.allow_custom_checks = True
+        if arg == "--allow-rules":
+            options.allow_rules = True
             index += 1
             continue
         name, sep, inline = arg.partition("=")
@@ -180,61 +184,142 @@ def _success_banner() -> str:
     return f"{message}\n"
 
 
-def _print_list(config: Config) -> int:
-    """Print built-in and configured custom checks without executing commands."""
-    for name in BUILTIN_CHECKS:
-        desc = CHECK_DESCRIPTIONS.get(name, name)
-        state = "enabled"
-        if name == "gtk-rules" and not config.gtk_rules.is_enabled:
-            state = "disabled"
-        elif (
-            name != "gtk-rules" and not getattr(config, name.replace("-", "_")).enabled
-        ):
-            state = "disabled"
-        sys.stdout.write(f"  {name} ({state}): {desc}\n")
-    for name in sorted(config.custom_checks):
-        custom = config.custom_checks[name]
-        state = "enabled" if custom.enabled else "disabled"
-        sys.stdout.write(f"  {name} (custom, {state})\n")
+def _print_list(manifests: dict[str, Manifest], configured: tuple[str, ...]) -> int:
+    """Print discovered and configured rules without importing rule code."""
+    configured_set = set(configured)
+    for name, manifest in manifests.items():
+        state = "configured" if name in configured_set else "unconfigured"
+        sys.stdout.write(f"  {name} ({state}): {manifest.description}\n")
+    missing = [name for name in configured if name not in manifests]
+    if missing:
+        for name in missing:
+            sys.stdout.write(f"  {name} (missing): rule manifest not found\n")
+        raise ConfigError(f"missing configured rule(s): {', '.join(missing)}")
     return 0
 
 
 def _print_help() -> int:
-    """Print CLI usage and built-in checks."""
+    """Print CLI usage text."""
     sys.stdout.write(HELP)
-    for name in BUILTIN_CHECKS:
-        desc = CHECK_DESCRIPTIONS.get(name, name)
-        sys.stdout.write(f"  {name}: {desc}\n")
     return 0
 
 
-def run(options: Options) -> int:
-    """Load config, run preflight, execute checks, and render output."""
-    target = options.path or Path.cwd()
-    if not target.is_dir():
-        raise UsageError(f"{target} is not a directory")
-    config = load_config(target)
-    if options.command == "list":
-        return _print_list(config)
+def _reject_preflight_spawn(_tasks: tuple[Task[Any], ...]) -> None:
+    """Prevent rule preflight hooks from spawning scheduler tasks."""
+    raise ExecutionError("preflight cannot spawn tasks")
 
-    preflight = run_preflight(
-        target,
-        config,
-        PreflightRequest(
-            requested=tuple(options.checks),
-            allow_custom_checks=options.allow_custom_checks,
-            no_gitignore=options.no_gitignore,
-        ),
-    )
-    context = load_scan_context(target, config, git_env=preflight.git_env)
-    results = run_dimensions(context, preflight.selected, jobs=options.jobs)
-    extra_errors = [preflight.git_env.error] if preflight.git_env.error else []
-    report = build_report(options.command, target, results, extra_errors)
-    text = report.to_json() if options.format == "json" else render_human(report)
+
+def _select_names(
+    names: tuple[str, ...],
+    is_enabled: Callable[[str], bool],
+    explicit: bool,
+) -> tuple[str, ...]:
+    """Filter enabled rules or reject explicitly requested disabled rules."""
+    active: list[str] = []
+    for name in names:
+        if is_enabled(name):
+            active.append(name)
+        elif explicit:
+            raise UsageError(f"rule {name} is disabled")
+    return tuple(active)
+
+
+def _load_rules_and_config(
+    target: Path,
+    documents: list[RawConfigDocument],
+    names: tuple[str, ...],
+) -> tuple[dict[str, type[Task[Any]]], Config]:
+    """Import selected rules and build config from pre-collected documents."""
+    rule_classes = load_rules(target, names)
+    options_registry = {name: cls.options_type for name, cls in rule_classes.items()}
+    config = load_config_from_documents(documents, options_registry, selected=names)
+    return rule_classes, config
+
+
+def _prepare_root(name: str, rule_cls: type[Task[Any]], scan: ScanContext) -> Task[Any]:
+    """Instantiate one rule and run its preflight hook."""
+    try:
+        task = rule_cls()
+    except ConfigError, UsageError:
+        raise
+    except Exception as error:
+        raise ExecutionError(f"failed to instantiate rule {name}: {error}") from error
+    task_ctx = Context(scan, name, _reject_preflight_spawn)
+    task.preflight(task_ctx)
+    return task
+
+
+def _instantiate_and_preflight(
+    active: tuple[str, ...],
+    rule_classes: dict[str, type[Task[Any]]],
+    scan: ScanContext,
+) -> dict[str, Task[Any]]:
+    """Instantiate selected root tasks and invoke each rule's preflight hook."""
+    return {name: _prepare_root(name, rule_classes[name], scan) for name in active}
+
+
+def _order_results(
+    active: tuple[str, ...], raw_results: dict[str, Result]
+) -> dict[str, Result]:
+    """Preserve declaration order for report output."""
+    ordered = {name: raw_results[name] for name in active if name in raw_results}
+    for name, result in raw_results.items():
+        if name not in ordered:
+            ordered[name] = result
+    return ordered
+
+
+def _write_output(options: Options, text: str) -> None:
+    """Write the rendered report to a file or stdout."""
     if options.output is not None:
         options.output.write_text(text, encoding="utf-8")
     else:
         sys.stdout.write(text or _success_banner())
+
+
+def run(options: Options) -> int:
+    """Discover, authorize, load, preflight, execute rules, and render output."""
+    target = options.path or Path.cwd()
+    if not target.is_dir():
+        raise UsageError(f"{target} is not a directory")
+    documents = collect_config_documents(target)
+    configured = names_from_documents(documents)
+    manifests = discover(target)
+    if options.command == "list":
+        return _print_list(manifests, configured)
+
+    preflight = run_preflight(
+        target,
+        configured,
+        manifests,
+        PreflightRequest(
+            requested=tuple(options.checks),
+            allow_rules=options.allow_rules,
+            no_gitignore=options.no_gitignore,
+            disabled=disabled_rule_names(documents),
+        ),
+    )
+    explicit = bool(options.checks)
+    rule_classes, config = _load_rules_and_config(target, documents, preflight.selected)
+    active = _select_names(
+        preflight.selected, lambda name: bool(config.sections[name].enabled), explicit
+    )
+    extra_errors = [preflight.git_env.error] if preflight.git_env.error else []
+    if not active:
+        report = build_report(options.command, target, {}, extra_errors)
+        text = report.to_json() if options.format == "json" else render_human(report)
+        _write_output(options, text)
+        return exit_code(report)
+
+    context = load_scan_context(target, config, git_env=preflight.git_env)
+    roots = _instantiate_and_preflight(active, rule_classes, context)
+    results = _order_results(active, run_tasks(roots, context, jobs=options.jobs))
+    report = build_report(options.command, target, results, extra_errors)
+    report.descriptions = {
+        name: manifests[name].description for name in results if name in manifests
+    }
+    text = report.to_json() if options.format == "json" else render_human(report)
+    _write_output(options, text)
     return exit_code(report)
 
 
@@ -266,6 +351,11 @@ def main(argv: list[str] | None = None) -> int:
         return 4
     except KeyboardInterrupt:
         sys.stderr.write("code-health: interrupted\n")
+        return 4
+    except SystemExit as error:
+        sys.stderr.write(
+            f"code-health: rule exited unexpectedly (code={error.code!r})\n"
+        )
         return 4
     except OSError as error:
         sys.stderr.write(f"code-health: {error}\n")

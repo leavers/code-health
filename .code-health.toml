@@ -1,5 +1,17 @@
+[readability]
+
+[parameter-sanity]
+
 [comment-coverage]
 excludes = ["tests/**"]
 
+[duplication]
+
 [directory-structure]
 singleton-excludes = [".github/workflows/", "docs/", "examples/"]
+
+[document-quality]
+
+[dependency-direction.python]
+# Legacy mutual package references. Remove entries when the cycle disappears.
+allow-cycles = [["src/code_health/core", "src/code_health/paths"]]
