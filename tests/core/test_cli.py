@@ -11,13 +11,14 @@ from pathlib import Path
 import pytest
 
 from code_health.cli import main, parse_args
-from code_health.core.errors import GitError
 from code_health.core.report import Report, build_report, exit_code, render_human
+from code_health.errors import GitError
 from code_health.rules import Blocker, Coverage, Result
 
 from ..support import (
     blocker_rule_source,
     isolated_loader_state,
+    write_replacing_rule,
     write_rule_package,
     write_rules_root,
     write_sentinel_init,
@@ -128,6 +129,42 @@ def test_list_missing_rule_and_unrelated_env_package_exit_two(
     assert main(["check", str(repo), "--allow-rules", "--no-gitignore"]) == 2
     assert "unknown rule env-rule" in capsys.readouterr().err
     assert not sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "configured"),
+    [
+        (["list"], "old-rule"),
+        (["check"], "old-rule"),
+        (["check", "old-rule"], "new-rule"),
+        (["old-rule"], "new-rule"),
+    ],
+)
+def test_replaced_rule_exits_two_without_importing(
+    tmp_path: Path, capsys, command: list[str], configured: str
+) -> None:
+    sentinel = tmp_path / "imported.txt"
+    rule_dir = write_replacing_rule(tmp_path, "new-rule", replaces="old-rule")
+    write_sentinel_init(rule_dir, sentinel)
+    (tmp_path / ".code-health.toml").write_text(f"[{configured}]\n")
+
+    assert main([*command, str(tmp_path), "--allow-rules"]) == 2
+    assert "old-rule (replaced by new-rule)" in capsys.readouterr().err
+    assert not sentinel.exists()
+
+
+def test_deployed_rule_takes_priority_over_replacement_hint(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setenv("CODE_HEALTH_SERIAL", "1")
+    write_replacing_rule(tmp_path, "new-rule", replaces="old-rule")
+    write_rule_package(tmp_path, "old-rule", blocker_rule_source("original"))
+    (tmp_path / ".code-health.toml").write_text("[old-rule]\n")
+
+    assert main(["list", str(tmp_path)]) == 0
+    assert "old-rule (configured)" in capsys.readouterr().out
+    assert main(["check", "old-rule", str(tmp_path), "--allow-rules"]) == 1
+    assert "original" in capsys.readouterr().out
 
 
 def test_incompatible_manifest_and_missing_rule_py_exit_two(

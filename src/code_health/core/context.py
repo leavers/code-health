@@ -12,7 +12,7 @@ from typing import Any
 from pathspec import PathSpec
 
 from code_health.core.config import CONFIG_FILENAME, LOCAL_RULES_DIR_REL, Config
-from code_health.core.errors import ExecutionError
+from code_health.errors import ExecutionError
 from code_health.paths.git import (
     GitEnvironment,
     detect_git_environment,

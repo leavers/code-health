@@ -17,7 +17,7 @@ from code_health.core.config import (
     parse_config,
 )
 from code_health.core.context import load_scan_context
-from code_health.core.errors import ConfigError
+from code_health.errors import ConfigError
 from code_health.rules import Options
 
 

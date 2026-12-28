@@ -8,7 +8,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from code_health.core.errors import ConfigError
+from code_health.errors import ConfigError
 
 RULES_PACKAGE = "code_health_rules"
 DOT_CONFIG_DIR = ".code-health"
@@ -17,7 +17,7 @@ MANIFEST_FILENAME = "rule.toml"
 API_VERSION = 1
 RULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 RESERVED_IDS = frozenset({"check", "list", "common"})
-MANIFEST_FIELDS = frozenset({"id", "api-version", "description"})
+MANIFEST_FIELDS = frozenset({"id", "api-version", "description", "replaces"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,11 +30,20 @@ class Manifest:
     description: str
     path: Path
     search_root: Path
+    replaces: str | None = None
 
     @property
     def import_path(self) -> str:
         """Return the logical Python import path for this rule's module."""
         return f"{RULES_PACKAGE}.{self.module_name}.rule"
+
+
+def missing_rule_label(name: str, manifests: dict[str, Manifest]) -> str:
+    """Include a declared replacement in diagnostics for an absent rule."""
+    for manifest in manifests.values():
+        if manifest.replaces == name:
+            return f"{name} (replaced by {manifest.id})"
+    return name
 
 
 def _logical_abs(path: Path) -> Path:
@@ -123,6 +132,12 @@ def _validate_manifest_fields(
 
 def _parse_manifest(entry: Path, search_root: Path) -> Manifest | None:
     """Parse a rule directory manifest, or return None if no rule.toml exists."""
+    if entry.name.startswith(("_", ".")):
+        return None
+    if entry.is_symlink() and not entry.exists():
+        raise ConfigError(f"broken rule symlink: {entry}")
+    if not entry.is_dir():
+        return None
     manifest_path = entry / MANIFEST_FILENAME
     if manifest_path.is_symlink() and not manifest_path.exists():
         raise ConfigError(f"broken rule manifest symlink: {manifest_path}")
@@ -132,6 +147,14 @@ def _parse_manifest(entry: Path, search_root: Path) -> Manifest | None:
     rule_id, api_version, description = _validate_manifest_fields(
         data, entry, manifest_path
     )
+    replaces = data.get("replaces")
+    if replaces is not None and (
+        not isinstance(replaces, str)
+        or not RULE_ID_RE.fullmatch(replaces)
+        or replaces in RESERVED_IDS
+        or replaces == rule_id
+    ):
+        raise ConfigError(f"{manifest_path}: invalid replaces {replaces!r}")
     return Manifest(
         id=rule_id,
         module_name=entry.name,
@@ -139,6 +162,7 @@ def _parse_manifest(entry: Path, search_root: Path) -> Manifest | None:
         description=description,
         path=entry,
         search_root=search_root,
+        replaces=replaces,
     )
 
 
@@ -157,18 +181,19 @@ def discover_manifests(repo: Path) -> dict[str, Manifest]:
             f"cannot read rules directory {package_dir}: {error}"
         ) from error
 
+    replacements: dict[str, str] = {}
     for entry in entries:
-        if entry.name.startswith(("_", ".")):
-            continue
-        if entry.is_symlink() and not entry.exists():
-            raise ConfigError(f"broken rule symlink: {entry}")
-        if not entry.is_dir():
-            continue
         manifest = _parse_manifest(entry, search_root)
         if manifest is None:
             continue
         if manifest.id in manifests:
             raise ConfigError(f"duplicate rule id {manifest.id!r}")
+        if manifest.replaces is not None:
+            previous = replacements.setdefault(manifest.replaces, manifest.id)
+            if previous != manifest.id:
+                raise ConfigError(
+                    f"{previous} and {manifest.id} both replace {manifest.replaces}"
+                )
         manifests[manifest.id] = manifest
 
     return dict(sorted(manifests.items()))

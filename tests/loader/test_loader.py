@@ -9,13 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from code_health.core.errors import ConfigError, ExecutionError, UsageError
+from code_health.errors import ConfigError, ExecutionError, UsageError
 from code_health.loader import API_VERSION, discover, load_rules
 from code_health.rules import Task
 
 from ..support import (
     isolated_loader_state,
     marker_rule_source,
+    write_replacing_rule,
     write_rule_package,
     write_rules_root,
     write_sentinel_init,
@@ -146,6 +147,22 @@ def test_discover_rejects_invalid_manifests(
         discover(tmp_path)
 
 
+@pytest.mark.parametrize("value", ["42", '"Bad_Id"', '"common"', '"new-rule"'])
+def test_discover_rejects_invalid_replaces(tmp_path: Path, value: str) -> None:
+    rule_dir = write_rule_package(tmp_path, "new-rule")
+    with (rule_dir / "rule.toml").open("a") as manifest:
+        manifest.write(f"replaces = {value}\n")
+    with pytest.raises(ConfigError, match="invalid replaces"):
+        discover(tmp_path)
+
+
+def test_discover_rejects_duplicate_replacements(tmp_path: Path) -> None:
+    write_replacing_rule(tmp_path, "alpha", replaces="old-rule")
+    write_replacing_rule(tmp_path, "beta", replaces="old-rule")
+    with pytest.raises(ConfigError, match="both replace old-rule"):
+        discover(tmp_path)
+
+
 def test_discover_rejects_invalid_utf8_manifest_with_path(tmp_path: Path) -> None:
     rule_dir = tmp_path / ".code-health" / "rules" / "code_health_rules" / "bad"
     rule_dir.mkdir(parents=True)
@@ -217,7 +234,7 @@ def test_load_rules_validates_contract_and_error_exit_categories(
         tmp_path,
         "config-boom",
         rule_source=(
-            "from code_health.core.errors import ConfigError\n"
+            "from code_health.rules import ConfigError\n"
             "raise ConfigError('bad rule setup')\n"
         ),
     )

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from code_health.core.errors import ConfigError, GitError, UsageError
+from code_health.errors import ConfigError, GitError, UsageError
 from code_health.loader import Manifest
 from code_health.preflight import (
     PreflightRequest,

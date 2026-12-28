@@ -11,7 +11,7 @@ import pytest
 
 from code_health.core.config import load_config, parse_config
 from code_health.core.context import load_scan_context
-from code_health.core.errors import ConfigError, ExecutionError
+from code_health.errors import ConfigError, ExecutionError
 from code_health.paths.git import GitEnvironment, detect_git_environment
 
 

@@ -20,7 +20,7 @@ from flexexecutor import BrokenProcessPool
 
 from code_health.core.config import Config
 from code_health.core.context import ScanContext
-from code_health.core.errors import ConfigError, ExecutionError, UsageError
+from code_health.errors import ConfigError, ExecutionError, UsageError
 from code_health.preflight import GitEnvironment
 from code_health.scheduler import run_tasks
 from code_health.scheduler import runner as scheduler_runner
