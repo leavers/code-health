@@ -77,6 +77,47 @@ def test_six_tier_precedence_conflicts(tmp_path: Path) -> None:
     assert ctx.files_for("common") == ["b.gen.py", "keep.py"]
 
 
+def test_gitignore_pdf_directories_and_root_experiments(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / ".gitignore").write_text(
+        "*.pdf\n!*.pdf/\n/experiments/\n", encoding="utf-8"
+    )
+    for rel in (
+        "experiments/run.py",
+        "src/experiments/run.py",
+        "book.pdf/ch1/notes.md",
+        "book.pdf/ch1/page.pdf",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    subprocess.run(
+        ["git", "add", "-f", "book.pdf", "experiments", "src"], cwd=tmp_path, check=True
+    )
+
+    ctx = load_scan_context(tmp_path, load_config(tmp_path))
+    assert ctx.git_env.mode == "git"
+    assert ctx.files_for("common") == [
+        ".gitignore",
+        "book.pdf/ch1/notes.md",
+        "src/experiments/run.py",
+    ]
+
+    no_gitignore = GitEnvironment(mode="disabled")
+    ctx = load_scan_context(tmp_path, load_config(tmp_path), no_gitignore)
+    assert "experiments/run.py" in ctx.files_for("common")
+
+    (tmp_path / ".code-health.toml").write_text(
+        '[common]\nexcludes = ["experiments/"]\n', encoding="utf-8"
+    )
+    ctx = load_scan_context(tmp_path, load_config(tmp_path), no_gitignore)
+    assert ctx.files_for("common") == [
+        ".gitignore",
+        "book.pdf/ch1/notes.md",
+        "book.pdf/ch1/page.pdf",
+    ]
+
+
 def test_no_gitignore_includes_gitignored_files(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     (tmp_path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")

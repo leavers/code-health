@@ -43,7 +43,6 @@ class CommonOptions:
             ".venv/",
             ".zig-cache/",
             "dist/",
-            "experiments/",
             "node_modules/",
             "playwright-report/",
             "pnpm-lock.yaml",

@@ -54,6 +54,18 @@ includes = ["**/*.py"]
 
 `code-health list` reads metadata without importing plugins. Review the deployed Python package before running `code-health check --allow-rules`. This grants the rules the same permissions as the invoking user. A repository setting cannot grant that permission. If every rule is explicitly disabled, the CLI checks manifests and common settings without asking for permission or importing code. Use `code-health check empty-file --allow-rules` to run one declared rule. The former `[custom-checks]` command protocol has been removed. Convert checks to `Task` classes and declare every desired section, including checks that previously ran by default.
 
+## Migrating path filters and package checks
+
+`experiments/` is no longer excluded by default. To skip only the top-level directory, add `/experiments/` to the root `.gitignore`. To skip directories with that name at any depth, use `experiments/`. In a Git worktree the default scan uses `git check-ignore --no-index`, so ignore patterns also apply to tracked files. For example, `*.pdf` followed by `!*.pdf/` on a separate line keeps directories named `*.pdf` visible while ignoring PDF files inside them.
+
+To exclude these directories even with `--no-gitignore`, add `experiments/` to `[common].excludes`. An explicit root `excludes` list replaces the common defaults.
+
+The shared `dependency-direction` rule now checks package cycles whenever it runs. Remove `package-cycles` from its Python, TypeScript and Zig tables, even if it was set to `false`. Keep any explicit `allow-cycles` exemptions. Each package cycle is matched separately. The reported file and line identify the first import in the displayed chain. The text report also groups reported package cycles by strongly connected component. JSON keeps the individual findings for automation.
+
+For Zig, a package corresponds to a directory. Two files in the same directory can be separate compilation modules and still belong to one package. The scanner reads literal `build.zig` bindings without running the build. Files inherit bindings along relative imports from their module root. For a file shared by several roots, the scanner keeps only bindings that all those roots resolve to the same target. For files unreachable from known roots, it uses globally unambiguous names. Ambiguous bindings, generated sources and computed names can leave gaps in the graph. For Python, set `dependency-direction.python.import-roots = ["tests"]` for a project-specific search path. The rule also reads pytest's `pythonpath` in the root `pyproject.toml`.
+
+File cycles retain the previous grouping. Each strongly connected component produces one closed chain. A top-level `dependency-direction.ignore-cycles` substring matching that chain or the legacy sorted list suppresses the entire file component, including other loops through its members. It does not suppress package cycles. Leave it empty for a complete audit. Zig imports inside test blocks are opt-in through `dependency-direction.zig.include-zig-tests`. Top-level imports in standalone test files are checked by default.
+
 ## Configuration and execution
 
 - Subclass `Options` as a dataclass and assign it to `Rule.options_type` for typed settings. `enabled`, `includes` and `excludes` are inherited. Use `ctx.config` for the root and `ctx.config_for(path)` for the governing configuration, including nested layers. `ctx.layers` exposes the layers in root-first order. `ctx.merged_config` combines all layers in declaration order for legacy repository-wide analysis. `ctx.files_for()` respects the governing layer's `enabled` flag, so a rule declared only in a subtree runs there. Paths are relative to `ctx.repo`.
