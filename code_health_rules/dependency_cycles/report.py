@@ -10,6 +10,11 @@ from code_health.rules import Blocker, Result
 
 from .graph import MAX_CYCLE_SETS, Graph, _CycleSearch, strong_components
 
+# Escape only the line boundaries recognized by str.splitlines().
+_LINE_BREAK_ESCAPES = {
+    ord(char): repr(char)[1:-1] for char in "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+}
+
 
 def _cycle_blocker(lang: str, graph: Graph, chain: list[str]) -> Blocker:
     """Display short sibling names while retaining full paths in the evidence."""
@@ -21,9 +26,10 @@ def _cycle_blocker(lang: str, graph: Graph, chain: list[str]) -> Blocker:
     ]
     names.append(names[0])
     files = ", ".join(f"{e.source}:{e.line} -> {e.target}" for e in edges)
+    message = f"{lang} scope {scope}/ cycle: {' -> '.join(names)} (files: {files})"
     return Blocker(
         rule="dependency-cycle",
-        message=f"{lang} scope {scope}/ cycle: {' -> '.join(names)} (files: {files})",
+        message=message.translate(_LINE_BREAK_ESCAPES),
         path=edges[0].source,
         line=edges[0].line,
         order=(len(edges), tuple(sorted(chain[:-1]))),
@@ -54,8 +60,9 @@ def report_cycles(
     for scope, component in components:
         if count := counts[component[0]]:
             noun = "cycle" if count == 1 else "cycles"
-            result.notes.append(
+            note = (
                 f"{lang} scope {scope or '.'}/ SCC ({len(component)} nodes, "
                 f"{count} reported {noun}): {', '.join(component)}"
             )
+            result.notes.append(note.translate(_LINE_BREAK_ESCAPES))
     return result
